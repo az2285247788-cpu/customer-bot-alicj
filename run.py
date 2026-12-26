@@ -3,7 +3,7 @@
 Set these before running (see README-fa.md):
   HIGHRISE_API_TOKEN  - bot API token (secret!)
   HIGHRISE_ROOM_ID    - room the bot should join
-  OWNER_USERNAME      - optional, defaults to CJ.AZ.1
+  OWNER_USERNAME      - optional, defaults to 89.67.13
 """
 import asyncio
 import os
