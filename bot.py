@@ -1,4 +1,4 @@
-"""Customer bot - rebuilt from scratch, memory-first. Feature 1: welcome."""
+"""CJ.AZ bot - rebuilt from scratch, memory-first. Feature 1: welcome."""
 from __future__ import annotations
 import asyncio, base64, contextvars, random, datetime, hashlib, json, os, re, socket, ssl, threading, time, urllib.parse, urllib.request
 from highrise import AnchorPosition, BaseBot, Position, SessionMetadata, User
@@ -12,8 +12,20 @@ class _SeenIds(dict):
     def add(self,key):
         self[key]=None
         while len(self)>1000: self.pop(next(iter(self)))
-OWNER_USERNAME=os.environ.get("OWNER_USERNAME","89.67.13")
-OWNER_ID=os.environ.get("OWNER_ID","675977ca6043fb9d3071f6c4")
+def _load_dotenv_early(path=".env"):
+    # Must run before the env globals below are read (see note).
+    try:
+        with open(path,encoding="utf-8") as fh:
+            for line in fh:
+                line=line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k,v=line.split("=",1)
+                    os.environ.setdefault(k.strip(),v.strip().strip('"').strip("'"))
+    except Exception:
+        pass
+_load_dotenv_early()
+OWNER_USERNAME=os.environ.get("OWNER_USERNAME","CJ.AZ.1")
+OWNER_ID=os.environ.get("OWNER_ID","69485a1bd2df26e681863c69")
 POINTS_FILE=os.environ.get("POINTS_FILE","points.json")
 ROOM_ID=os.environ.get("HIGHRISE_ROOM_ID","")
 WELCOME_TEMPLATE="سلام @{username} به روم {room_name} خوش آمدی❤️ امیدوارم اوقات خوبی را سپری کنی برای اطلاعات بیشتر !help را تایپ کنید ✨️"
@@ -40,7 +52,7 @@ MANUAL_TEXT=('🤖 رنت ربات هایرایز\n'
 '📅 روزانه: ۱۲۰ گلد\n'
 '🗓 ماهانه: ۲۰۰۰ گلد\n'
 '\n'
-'برای رنت به پیوی @89.67.13 پیام بدید ❤️')
+'برای رنت به پیوی @CJ.AZ.1 پیام بدید ❤️')
 # DM menu (approved 2026-12-25): non-command DM gets a short menu;
 # 1/price keywords -> prices, 2/features -> features, 3/owner ->
 # owner. Short texts only (long DMs get silently dropped).
@@ -48,7 +60,7 @@ DM_MENU_TEXT="چیو می‌خوای بدونی؟\n۱ قیمت رنت\n۲ قاب
 DM_PRICE_TEXT="⏰ ساعتی: ۳۰ گلد\n📅 روزانه: ۱۲۰ گلد\n🗓 ماهانه: ۲۰۰۰ گلد"
 DM_FEATURES_TEXT=("👋 خوش‌آمد گویی\n🧠 هوش مصنوعی\n💃 ۲۳۰ دنس\n😂 جوک\n"
 "🎲 تاس\n🔒 قفل کاربر\n🔇 خفه کردن کاربر\n📢 اسپم\n📍 نقطه p و g")
-DM_OWNER_TEXT="برای رنت به پیوی @89.67.13 پیام بدید ❤️"
+DM_OWNER_TEXT="برای رنت به پیوی @CJ.AZ.1 پیام بدید ❤️"
 def _dm_menu_reply(text):
     t=(text or "").strip().replace("ي","ی").replace("ك","ک")
     t=t.translate(str.maketrans("۱۲۳١٢٣","123123"))
@@ -558,7 +570,7 @@ class Bot(BaseBot):
     exact com spot."""
     def __init__(self):
         super().__init__()
-        self.room_name=""; self.room_owner_id=""; self.bot_id=""
+        self.room_name=""; self.room_owner_id=""; self.bot_id=""; self.session_room_id=""
         self._sync_timer=None; self._sync_lock=threading.Lock(); self.bot_username=os.environ.get("BOT_USERNAME","").strip().lower(); self._ai_last={}; self._ai_hist={}; self._ai_sem=asyncio.Semaphore(3)
         self._seen_dm_ids=_SeenIds(); self._dm_busy=set(); self._dm_last={}; self._dm_locks={}; self._dm_baseline=set(); self._dm_last_event={}; self._dm_poll_task=None; self._dm_poll_baseline=False; self._dm_poll_cycle=0; self._dm_attempts={}; self._welcomed_at={}; self._present_ids=set(); self._left_at={}; self._pos_task=None; self._restore_failed=False; self._last_pos_save=0.0; self._walk_gen=0
         self._dance_idx=0; self._dance_task=None; self._dance_wake=None; self._dance_hold=0; self.positions={}; self._walk_task=None
@@ -596,7 +608,15 @@ class Bot(BaseBot):
         self._backfill_com_spots()
 
     # ---------- memory ----------
-    def _room_key(self): return ROOM_ID or self.room_owner_id or self.room_name or "default"
+    def _room_key(self):
+        # NEVER the bare room-owner id: two rooms with the same
+        # owner would share one spot/points slot and overwrite
+        # each other. Composite owner+name is the last resort.
+        if ROOM_ID: return ROOM_ID
+        if getattr(self,"session_room_id",""): return self.session_room_id
+        if self.room_owner_id or self.room_name:
+            return f"{self.room_owner_id}:{self.room_name}"
+        return "default"
     def _room(self):
         rooms=self.memory.setdefault("rooms",{})
         return rooms.setdefault(self._room_key(),{"welcomes":0,"visitors":{}})
@@ -648,6 +668,18 @@ class Bot(BaseBot):
         if sync and MEMORY_SYNC:
             if self.bot_id and self._remote_ready: self._schedule_sync()
             else: self._sync_dirty=True  # publish after remote merge
+    def _sync_payload(self):
+        try:
+            mem=json.loads(json.dumps(self.memory,ensure_ascii=False))
+            for room in (mem.get("rooms") or {}).values():
+                if isinstance(room,dict) and isinstance(room.get("visitors"),dict) and len(room["visitors"])>30:
+                    keep=sorted(room["visitors"].items(),
+                                key=lambda kv:_safe_float((kv[1] or {}).get("last_join")) if isinstance(kv[1],dict) else 0,
+                                reverse=True)[:30]
+                    room["visitors"]=dict(keep)
+            return json.dumps(mem,ensure_ascii=False).encode()
+        except Exception:
+            return json.dumps(self.memory,ensure_ascii=False).encode()
     def _publish_payload(self,topic,payload):
         try:
             _mqtt_publish_retained(topic,payload); self._sync_failures=0
@@ -661,7 +693,7 @@ class Bot(BaseBot):
             self._sync_dirty=True; return
         with self._sync_lock:
             if self._sync_timer: self._sync_timer.cancel()
-            payload=json.dumps(self.memory,ensure_ascii=False).encode()
+            payload=self._sync_payload()
             topic=_memory_topic(self.bot_id)
             self._sync_dirty=False
             def pub(): self._publish_payload(topic,payload)
@@ -678,7 +710,7 @@ class Bot(BaseBot):
             self._sync_dirty=True; return None
         with self._sync_lock:
             if self._sync_timer: self._sync_timer.cancel(); self._sync_timer=None
-            payload=json.dumps(self.memory,ensure_ascii=False).encode()
+            payload=self._sync_payload()
             topic=_memory_topic(self.bot_id)
             self._sync_dirty=False
         t=threading.Thread(target=self._publish_payload,args=(topic,payload),daemon=True); t.start(); return t
@@ -783,7 +815,8 @@ class Bot(BaseBot):
             if self._merge_snapshot(remote,base_ts): merged+=1
         if merged: self._save(sync=False,bump_ts=False)
         need=min(2,len(MEMORY_BROKERS))
-        ready=responded>=need
+        ready=responded>=need and (merged>0 or self._memory_rich()
+                                   or responded>=len(MEMORY_BROKERS))
         if not ready and self._remote_attempts>=6 and responded>=1 and (merged or self._memory_rich()):
             # One broker keeps answering and we already absorbed its
             # snapshot (or local volume memory is the truth): accept
@@ -1132,8 +1165,10 @@ class Bot(BaseBot):
         # com spot by exact room name, but only when unambiguous -
         # two same-named rooms must never steal each other's spot.
         if self.room_name:
-            matches=[v for v in self._com_spots().values()
-                     if _valid_pos(v) and (v.get("room_name") or "")==self.room_name]
+            all_spots=[v for v in self._com_spots().values() if _valid_pos(v)]
+            matches=[v for v in all_spots
+                     if (v.get("room_name") or "")==self.room_name
+                     or (not v.get("room_name") and len(all_spots)==1)]
             spots={(v["x"],v["y"],v["z"]) for v in matches}
             if len(spots)==1:
                 adopted=dict(max(matches,key=lambda v:_safe_float(v.get("ts"))))
@@ -1159,6 +1194,15 @@ class Bot(BaseBot):
     async def _pos_saver(self):
         while True:
             await asyncio.sleep(10)
+            try:
+                if (self._restore_failed and not self._com_since_start
+                        and time.time()-getattr(self,"_restore_retry_at",0)>=60):
+                    self._restore_retry_at=time.time()
+                    dest=self._restore_dest()
+                    if _valid_pos(dest):
+                        print("[restore] retrying walk to saved spot",dest)
+                        self._start_walk_home(Position(dest["x"],dest["y"],dest["z"],dest.get("facing","FrontRight")))
+            except Exception: pass
             try:
                 if self._dance_hold>0 or self._restore_failed or self._restoring or not self._remote_ready: continue
                 if not self.bot_id: self.bot_id=str(getattr(self.highrise,"my_id","") or "")
@@ -1425,7 +1469,7 @@ class Bot(BaseBot):
         room=self._room(); spam=room.get("spam")
         if not isinstance(spam,dict): spam={}
         if not (isinstance(spam.get("text"),str) and spam["text"].strip()):
-            spam["text"]="🔥 به روم 89.67.13 خوش اومدین! 🔥"
+            spam["text"]="🔥 به روم CJ.AZ.1 خوش اومدین! 🔥"
         try: spam["interval"]=max(1,min(3600,int(spam.get("interval") or 5)))
         except Exception: spam["interval"]=5
         spam["active"]=bool(spam.get("active"))
@@ -1482,7 +1526,7 @@ class Bot(BaseBot):
 
 
     # ---------- bot admins ----------
-    # ad @user / notad @user: ONLY bot owner (89.67.13). A bot admin
+    # ad @user / notad @user: ONLY bot owner (CJ.AZ.1). A bot admin
     # can do everything the bot owner can (go/com, lok/shot, set,
     # spam, !دنس بعدی, @bot com) but cannot add/remove admins.
     # listad: show the list.
@@ -1535,6 +1579,7 @@ class Bot(BaseBot):
         try:
             self.room_name=session_metadata.room_info.room_name or ""
             self.room_owner_id=session_metadata.room_info.owner_id or ""
+            self.session_room_id=str(getattr(session_metadata.room_info,"room_id","") or getattr(session_metadata.room_info,"id","") or "")
             self.bot_id=str(getattr(session_metadata,"user_id","") or "")
         except Exception: pass
         if not self.bot_id: self.bot_id=str(getattr(self.highrise,"my_id","") or "")

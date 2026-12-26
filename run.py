@@ -3,7 +3,7 @@
 Set these before running (see README-fa.md):
   HIGHRISE_API_TOKEN  - bot API token (secret!)
   HIGHRISE_ROOM_ID    - room the bot should join
-  OWNER_USERNAME      - optional, defaults to 89.67.13
+  OWNER_USERNAME      - optional, defaults to CJ.AZ.1
 """
 import asyncio
 import os
@@ -11,8 +11,6 @@ import sys
 import time
 
 from highrise.__main__ import BotDefinition, main
-
-from bot import Bot
 
 
 def load_dotenv(path: str = ".env") -> None:
@@ -26,8 +24,12 @@ def load_dotenv(path: str = ".env") -> None:
                 os.environ.setdefault(key.strip(), value.strip())
 
 
+# Load .env BEFORE importing bot: bot.py reads HIGHRISE_ROOM_ID and
+# OWNER_* at import time, and on SillyDev they live only in .env.
+load_dotenv()
+from bot import Bot
+
 if __name__ == "__main__":
-    load_dotenv()
     token = os.environ.get("HIGHRISE_API_TOKEN", "")
     room_id = os.environ.get("HIGHRISE_ROOM_ID", "")
     if not token or not room_id:
