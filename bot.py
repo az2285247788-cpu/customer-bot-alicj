@@ -24,8 +24,8 @@ def _load_dotenv_early(path=".env"):
     except Exception:
         pass
 _load_dotenv_early()
-OWNER_USERNAME=os.environ.get("OWNER_USERNAME","CJ.AZ.1")
-OWNER_ID=os.environ.get("OWNER_ID","69485a1bd2df26e681863c69")
+OWNER_USERNAME=os.environ.get("OWNER_USERNAME","89.67.13")
+OWNER_ID=os.environ.get("OWNER_ID","675977ca6043fb9d3071f6c4")
 POINTS_FILE=os.environ.get("POINTS_FILE","points.json")
 ROOM_ID=os.environ.get("HIGHRISE_ROOM_ID","")
 WELCOME_TEMPLATE="سلام @{username} به روم {room_name} خوش آمدی❤️ امیدوارم اوقات خوبی را سپری کنی برای اطلاعات بیشتر !help را تایپ کنید ✨️"
@@ -52,7 +52,7 @@ MANUAL_TEXT=('🤖 رنت ربات هایرایز\n'
 '📅 روزانه: ۱۲۰ گلد\n'
 '🗓 ماهانه: ۲۰۰۰ گلد\n'
 '\n'
-'برای رنت به پیوی @CJ.AZ.1 پیام بدید ❤️')
+'برای رنت به پیوی @89.67.13 پیام بدید ❤️')
 # DM menu (approved 2026-12-25): non-command DM gets a short menu;
 # 1/price keywords -> prices, 2/features -> features, 3/owner ->
 # owner. Short texts only (long DMs get silently dropped).
@@ -60,7 +60,7 @@ DM_MENU_TEXT="چیو می‌خوای بدونی؟\n۱ قیمت رنت\n۲ قاب
 DM_PRICE_TEXT="⏰ ساعتی: ۳۰ گلد\n📅 روزانه: ۱۲۰ گلد\n🗓 ماهانه: ۲۰۰۰ گلد"
 DM_FEATURES_TEXT=("👋 خوش‌آمد گویی\n🧠 هوش مصنوعی\n💃 ۲۳۰ دنس\n😂 جوک\n"
 "🎲 تاس\n🔒 قفل کاربر\n🔇 خفه کردن کاربر\n📢 اسپم\n📍 نقطه p و g")
-DM_OWNER_TEXT="برای رنت به پیوی @CJ.AZ.1 پیام بدید ❤️"
+DM_OWNER_TEXT="برای رنت به پیوی @89.67.13 پیام بدید ❤️"
 def _dm_menu_reply(text):
     t=(text or "").strip().replace("ي","ی").replace("ك","ک")
     t=t.translate(str.maketrans("۱۲۳١٢٣","123123"))
@@ -1469,7 +1469,7 @@ class Bot(BaseBot):
         room=self._room(); spam=room.get("spam")
         if not isinstance(spam,dict): spam={}
         if not (isinstance(spam.get("text"),str) and spam["text"].strip()):
-            spam["text"]="🔥 به روم CJ.AZ.1 خوش اومدین! 🔥"
+            spam["text"]="🔥 به روم 89.67.13 خوش اومدین! 🔥"
         try: spam["interval"]=max(1,min(3600,int(spam.get("interval") or 5)))
         except Exception: spam["interval"]=5
         spam["active"]=bool(spam.get("active"))
@@ -1526,7 +1526,7 @@ class Bot(BaseBot):
 
 
     # ---------- bot admins ----------
-    # ad @user / notad @user: ONLY bot owner (CJ.AZ.1). A bot admin
+    # ad @user / notad @user: ONLY bot owner (89.67.13). A bot admin
     # can do everything the bot owner can (go/com, lok/shot, set,
     # spam, !دنس بعدی, @bot com) but cannot add/remove admins.
     # listad: show the list.
