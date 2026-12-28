@@ -1745,14 +1745,52 @@ class Bot(BaseBot):
         if not target_id:
             await self._send_long(send,f"@{target_name} رو پیدا نکردم داداش",limit=200)
             return True
+        # Bots cannot initiate a DM conversation, so bulk can fail
+        # for a user who never messaged the bot. Fallbacks, in
+        # order: bulk, existing conversation, whisper in-room.
+        sent_ok=False; last_err=None
         try:
             res=await asyncio.wait_for(
                 self.highrise.send_message_bulk([target_id],DM_MENU_TEXT),timeout=6)
             if res is not None and type(res).__name__=="Error":
                 raise RuntimeError(getattr(res,"message",str(res)))
+            sent_ok=True
         except Exception as e:
-            print(f"[dm] guide send failed @{target_name} err={e!r}",flush=True)
-            await self._send_long(send,f"برای @{target_name} ارسال نشد داداش",limit=200)
+            last_err=e
+            print(f"[dm] guide bulk failed @{target_name} err={e!r}",flush=True)
+        if not sent_ok:
+            try:
+                for not_joined in (False,True):
+                    resp=await asyncio.wait_for(
+                        self.highrise.get_conversations(not_joined,None),timeout=5)
+                    if resp is not None and type(resp).__name__=="Error":
+                        continue
+                    for conv in (getattr(resp,"conversations",None) or []):
+                        if target_id in (getattr(conv,"member_ids",None) or []):
+                            res=await asyncio.wait_for(self.highrise.send_message(
+                                str(conv.id),DM_MENU_TEXT),timeout=6)
+                            if res is not None and type(res).__name__=="Error":
+                                raise RuntimeError(getattr(res,"message",str(res)))
+                            sent_ok=True; break
+                    if sent_ok: break
+            except Exception as e:
+                last_err=e
+                print(f"[dm] guide conv failed @{target_name} err={e!r}",flush=True)
+        if not sent_ok:
+            try:
+                in_room=any(u.id==target_id for u,_p in await self._room_users())
+                if in_room:
+                    await asyncio.wait_for(
+                        self.highrise.send_whisper(target_id,DM_MENU_TEXT),timeout=6)
+                    sent_ok=True
+            except Exception as e:
+                last_err=e
+                print(f"[dm] guide whisper failed @{target_name} err={e!r}",flush=True)
+        if not sent_ok:
+            print(f"[dm] guide send failed @{target_name} err={last_err!r}",flush=True)
+            await self._send_long(send,
+                f"برای @{target_name} ارسال نشد داداش؛ اول باید خودش یه بار به ربات پیام بده",
+                limit=200)
             return True
         sent_map[key]=time.time()
         print(f"[dm] guide panel sent to @{target_name}",flush=True)
