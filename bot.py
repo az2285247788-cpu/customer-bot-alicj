@@ -580,7 +580,7 @@ class Bot(BaseBot):
         super().__init__()
         self.room_name=""; self.room_owner_id=""; self.bot_id=""; self.session_room_id=""
         self._sync_timer=None; self._sync_lock=threading.Lock(); self.bot_username=os.environ.get("BOT_USERNAME","").strip().lower(); self._ai_last={}; self._ai_hist={}; self._ai_sem=asyncio.Semaphore(3)
-        self._seen_dm_ids=_SeenIds(); self._dm_busy=set(); self._dm_last={}; self._dm_locks={}; self._dm_baseline=set(); self._dm_last_event={}; self._dm_poll_task=None; self._dm_poll_baseline=False; self._dm_poll_cycle=0; self._dm_attempts={}; self._welcomed_at={}; self._present_ids=set(); self._left_at={}; self._pos_task=None; self._restore_failed=False; self._last_pos_save=0.0; self._walk_gen=0
+        self._seen_dm_ids=_SeenIds(); self._dm_busy=set(); self._dm_last={}; self._dm_locks={}; self._dm_baseline=set(); self._dm_last_event={}; self._dm_poll_task=None; self._dm_poll_baseline=False; self._dm_poll_cycle=0; self._dm_attempts={}; self._dm_retry_after={}; self._welcomed_at={}; self._present_ids=set(); self._left_at={}; self._pos_task=None; self._restore_failed=False; self._last_pos_save=0.0; self._walk_gen=0
         self._dance_idx=0; self._dance_task=None; self._dance_wake=None; self._dance_hold=0; self.positions={}; self._walk_task=None
         self.locked={}; self.muted_users=set(); self._lok_tasks={}
         self._spam_task=None
@@ -1203,9 +1203,11 @@ class Bot(BaseBot):
         while True:
             await asyncio.sleep(10)
             try:
+                _backoff=min(600,60*(2**getattr(self,"_restore_fail_count",0)))
                 if (self._restore_failed and not self._com_since_start
-                        and time.time()-getattr(self,"_restore_retry_at",0)>=60):
+                        and time.time()-getattr(self,"_restore_retry_at",0)>=_backoff):
                     self._restore_retry_at=time.time()
+                    self._restore_fail_count=getattr(self,"_restore_fail_count",0)+1
                     dest=self._restore_dest()
                     if _valid_pos(dest):
                         print("[restore] retrying walk to saved spot",dest)
@@ -1246,7 +1248,7 @@ class Bot(BaseBot):
                         if self.bot_id and u.id==self.bot_id: pos=p
                     if isinstance(pos,Position):
                         if abs(pos.y-dest.y)<=0.51 and ((pos.x-dest.x)**2+(pos.z-dest.z)**2)**0.5<=0.85:
-                            self._restore_failed=False
+                            self._restore_failed=False; self._restore_fail_count=0
                             self._room()["last_pos"]={"x":dest.x,"y":dest.y,"z":dest.z,"facing":getattr(dest,"facing","FrontRight"),"ts":time.time()}
                             self._save(); print("[restore] back at saved spot")
                             return True
@@ -1875,7 +1877,14 @@ class Bot(BaseBot):
             sender=str(getattr(last,"sender_id","") or "")
             if not sender or (self.bot_id and sender==self.bot_id and sender!=OWNER_ID):
                 continue
-            if self._msg_id(last) in self._seen_dm_ids: continue
+            if time.time()<self._dm_retry_after.get(self._msg_id(last),0): continue
+            if self._msg_id(last) in self._seen_dm_ids:
+                if self._msg_id(last) in self._dm_retry_after:
+                    # cooldown passed and still unanswered: retry it
+                    self._seen_dm_ids.pop(self._msg_id(last),None)
+                    self._dm_retry_after.pop(self._msg_id(last),None)
+                else:
+                    continue
             conv_id=str(getattr(conv,"id","") or "")
             if not conv_id: continue
             if first and time.time()-self._msg_ts(last)>900:
@@ -1991,7 +2000,10 @@ class Bot(BaseBot):
         self._dm_last_event[conversation_id]=time.time()
         user=await self._dm_user(user_id)
         for mid,text in texts:
-            ok=await self._handle_dm_text(user,text,send,uid)
+            try:
+                ok=await self._handle_dm_text(user,text,send,uid)
+            except Exception as e:
+                print(f"[dm] handle failed mid={mid} err={e!r}",flush=True); ok=False
             if ok:
                 self._dm_attempts.pop(mid,None)
             else:
@@ -2004,7 +2016,9 @@ class Bot(BaseBot):
                     self._seen_dm_ids.pop(mid,None)
                     print(f"[dm] send failed, will retry attempt={n} mid={mid}",flush=True)
                 else:
-                    print(f"[dm] send failed {n}x, giving up mid={mid}",flush=True)
+                    self._dm_attempts[mid]=0
+                    self._dm_retry_after[mid]=time.time()+300
+                    print(f"[dm] send failed {n}x, retry after cooldown mid={mid}",flush=True)
     async def on_chat(self,user:User,message:str):
         if self._is_self(user): return
         self._recover_missed_join(user,"chat")
