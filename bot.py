@@ -1,4 +1,4 @@
-"""CJ.AZ bot - rebuilt from scratch, memory-first. Feature 1: welcome."""
+"""Customer bot - rebuilt from scratch, memory-first. Feature 1: welcome."""
 from __future__ import annotations
 import asyncio, base64, contextvars, random, datetime, hashlib, json, os, re, socket, ssl, threading, time, urllib.parse, urllib.request
 from highrise import AnchorPosition, BaseBot, Position, SessionMetadata, User
@@ -56,7 +56,15 @@ MANUAL_TEXT=('🤖 رنت ربات هایرایز\n'
 # DM menu (approved 2026-12-25): non-command DM gets a short menu;
 # 1/price keywords -> prices, 2/features -> features, 3/owner ->
 # owner. Short texts only (long DMs get silently dropped).
-DM_MENU_TEXT="چیو می‌خوای بدونی؟\n۱ قیمت رنت\n۲ قابلیت‌ها\n۳ صاحب ربات"
+# Owner's own bots: buy/rent both -> CJ.AZ.1. Customer bots:
+# rent -> that bot's owner, permanent buy -> CJ.AZ.1 (Alireza).
+if OWNER_USERNAME.lower()=="cj.az.1":
+    DM_MENU_TEXT=("چیو می‌خوای بدونی؟\n۱ قیمت رنت\n۲ قابلیت‌ها\n۳ صاحب ربات\n"
+    "برای خرید ربات دائمی یا رنت ربات پیام بده به @CJ.AZ.1")
+else:
+    DM_MENU_TEXT=("چیو می‌خوای بدونی؟\n۱ قیمت رنت\n۲ قابلیت‌ها\n۳ صاحب ربات\n"
+    f"برای رنت ربات به @{OWNER_USERNAME} پیام بده\n"
+    "برای خرید ربات دائمی به @CJ.AZ.1 پیام بده")
 DM_PRICE_TEXT="⏰ ساعتی: ۳۰ گلد\n📅 روزانه: ۱۲۰ گلد\n🗓 ماهانه: ۲۰۰۰ گلد"
 DM_FEATURES_TEXT=("👋 خوش‌آمد گویی\n🧠 هوش مصنوعی\n💃 ۲۳۰ دنس\n😂 جوک\n"
 "🎲 تاس\n🔒 قفل کاربر\n🔇 خفه کردن کاربر\n📢 اسپم\n📍 نقطه p و g")
@@ -1698,6 +1706,58 @@ class Bot(BaseBot):
                     uname=(resp.user.username or "")
             except Exception: pass
         return User(user_id,uname)
+
+    async def _dm_guide_to(self,user,target_name,send):
+        """Owner-only, in bot DM: راهنمایی @username sends the DM
+        menu panel to that user. One user at a time, 1h cooldown per
+        target, so it cannot be used as a spam/advertising blast."""
+        if not self._is_owner(user):
+            await self._send_long(send,"⛔ فقط مالک ربات",limit=200)
+            return True
+        target_name=(target_name or "").lstrip("@").strip()
+        if not target_name:
+            await self._send_long(send,"بنویس: راهنمایی @username",limit=200)
+            return True
+        sent_map=getattr(self,"_guide_sent",None)
+        if sent_map is None:
+            sent_map=self._guide_sent={}
+        key=target_name.lower()
+        if time.time()-sent_map.get(key,0)<3600:
+            await self._send_long(send,f"تازه برای @{target_name} فرستادم داداش",limit=200)
+            return True
+        target_id=None
+        for u,_pos in await self._room_users():
+            if (u.username or "").lower()==key:
+                target_id=u.id; break
+        if not target_id:
+            def _lookup():
+                url="https://webapi.highrise.game/users/"+urllib.parse.quote(target_name)
+                req=urllib.request.Request(url,headers={"User-Agent":"Mozilla/5.0"})
+                with urllib.request.urlopen(req,timeout=6) as r:
+                    return json.loads(r.read().decode("utf-8","replace"))
+            try:
+                data=await asyncio.to_thread(_lookup)
+                if isinstance(data,dict):
+                    inner=data.get("user") if isinstance(data.get("user"),dict) else data
+                    target_id=inner.get("user_id") or inner.get("id")
+            except Exception as e:
+                print(f"[dm] guide lookup failed @{target_name} err={e!r}",flush=True)
+        if not target_id:
+            await self._send_long(send,f"@{target_name} رو پیدا نکردم داداش",limit=200)
+            return True
+        try:
+            res=await asyncio.wait_for(
+                self.highrise.send_message_bulk([target_id],DM_MENU_TEXT),timeout=6)
+            if res is not None and type(res).__name__=="Error":
+                raise RuntimeError(getattr(res,"message",str(res)))
+        except Exception as e:
+            print(f"[dm] guide send failed @{target_name} err={e!r}",flush=True)
+            await self._send_long(send,f"برای @{target_name} ارسال نشد داداش",limit=200)
+            return True
+        sent_map[key]=time.time()
+        print(f"[dm] guide panel sent to @{target_name}",flush=True)
+        await self._send_long(send,f"فرستادم برای @{target_name} ✅",limit=200)
+        return True
     async def _handle_dm_text(self,user,text,send,uid):
         """DM/whisper: commands work exactly like in-room (replies go
         back to the DM); anything else gets the menu reply. Exact
@@ -1706,6 +1766,9 @@ class Bot(BaseBot):
                 str.maketrans("۱۲۳١٢٣","123123")) in ("1","2","3"):
             print(f"[dm] uid={uid} menu choice text={(text or '')[:40]!r}",flush=True)
             return await self._dm_manual(send,uid,text)
+        _gm=re.match(r"^!?راهنمایی\s+(@?[\w.]+)$",(text or "").strip())
+        if _gm:
+            return await self._dm_guide_to(user,_gm.group(1),send)
         token=_REPLY_SINK.set(send)
         try:
             handled=await self._handle_text(user,(text or "").strip())
