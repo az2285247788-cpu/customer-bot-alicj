@@ -1,7 +1,7 @@
 """PastiLBot - SukaRise bot, rebuilt from zero with Alireza (@CJ.AZ.1).
 
-Feature 1: place memory. "ربات بیا" (bot owner / room owner /
-room admins / bot admins) brings the bot to the caller and saves that
+Feature 1: place memory. "ربات بیا" (bot owner / room owner ONLY)
+brings the bot to the caller and saves that
 spot for this room forever in a JSON file; on startup the bot returns
 to the saved spot of the room it entered.
 Feature 2: self-dance. "دنس بعدی" (bot owner / room owner ONLY)
@@ -19,8 +19,7 @@ Feature 5: welcome/goodbye. On join the bot greets the player in
 room chat with the room name; on leave it says goodbye. Never to
 itself, never duplicated.
 Feature 6: outfit copy. "شبیه @username" copies that player's skin
-onto the bot; bare "شبیه" copies the caller's (bot owner / room
-owner / room admins / bot admins).
+onto the bot; bare "شبیه" copies the caller's (bot owner ONLY).
 Feature 7: dice and jokes for everyone. "تاس" rolls 1-6, "جوک"
 tells a random one of the 119 jokes.
 Feature 8: bring/take. "بیارش @username" teleports that player to
@@ -596,7 +595,7 @@ class PastiLBot(Bot):
     async def on_chat(self, user: User, message: str) -> None:
         print(f"[chat] {user.username}: {message!r}", flush=True)
         text = " ".join((message or "").strip().lstrip("!").split())
-        # Feature 4: spam commands (privileged roles, like "ربات بیا").
+        # Feature 4: spam commands (privileged roles).
         raw = (message or "").strip()
         if raw.startswith("!"):
             raw = raw[1:].lstrip()
@@ -685,10 +684,10 @@ class PastiLBot(Bot):
             self._stop_dance()
             print(f"[dance] stopped by {user.username}", flush=True)
             return
-        # Feature 6: outfit copy (privileged roles, like "ربات بیا").
+        # Feature 6: outfit copy (bot owner ONLY).
         shabih = text.replace("‌", " ")
         if shabih == "شبیه" or shabih.startswith("شبیه "):
-            if not await self._is_privileged(user):
+            if user.username.lower() != OWNER_USERNAME.lower():
                 print(f"[outfit] 'شبیه' denied for {user.username}",
                       flush=True)
                 return
@@ -734,7 +733,7 @@ class PastiLBot(Bot):
             await self._call("outfit", self.api.chat(
                 f"اسکینم شبیه @{target_label} شد 👕"))
             return
-        # Feature 8: bring/take (privileged roles, like "ربات بیا").
+        # Feature 8: bring/take (privileged roles).
         # "بیارش @username" teleports that player to the caller;
         # "ببرم @username" teleports the caller to that player.
         # SDK teleport_user needs the bot to be a room MODERATOR
@@ -939,7 +938,8 @@ class PastiLBot(Bot):
         if text != "ربات بیا":
             return
         try:
-            if not await self._is_privileged(user):
+            # Bot owner and room owner ONLY (no admins).
+            if not self._is_owner(user):
                 print(f"[place] 'ربات بیا' denied for {user.username}",
                       flush=True)
                 return
