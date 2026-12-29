@@ -134,17 +134,19 @@ class PastiLBot(Bot):
         # sink: None=room chat, ("whisper", user_id), ("dm", conversation_id)
         try:
             if sink is None:
-                await self.api.chat(text)
+                await asyncio.wait_for(self.api.chat(text), timeout=15)
             elif sink[0] == "whisper":
-                await self.api.whisper(sink[1], text)
+                await asyncio.wait_for(self.api.whisper(sink[1], text), timeout=15)
             else:
-                await self.api.send_message(sink[1], text)
+                await asyncio.wait_for(self.api.send_message(sink[1], text), timeout=15)
+            print(f"[reply] sent: {text[:60]!r}", flush=True)
         except Exception as e:
             print(f"[reply] failed: {e!r}", flush=True)
 
     # ---- lifecycle ----
     async def on_start(self, session) -> None:
-        print(f"[bot] online in {session.room_info.room_name}", flush=True)
+        print(f"[bot] online in {session.room_info.room_name} subs={sorted(self._subscriptions())}", flush=True)
+        asyncio.create_task(self._reply("🤖 ربات آنلاینه داداش، دستور بده", None))
         room = self._room()
         spot = room.get("com_spot")
         if spot:
@@ -194,11 +196,14 @@ class PastiLBot(Bot):
         pass
 
     async def on_chat(self, user: User, message: str) -> None:
+        print(f"[chat] {user.username}: {message!r}", flush=True)
         if self.session is not None and user.id == self.session.user_id:
             return
-        await self._handle(user, message, None)
+        handled = await self._handle(user, message, None)
+        print(f"[chat] handled={handled} for {message!r}", flush=True)
 
     async def on_whisper(self, user: User, message: str) -> None:
+        print(f"[whisper] {user.username}: {message!r}", flush=True)
         await self._handle(user, message, ("whisper", user.id))
 
     async def on_message(self, user_id: str, conversation_id: str, is_new_conversation: bool) -> None:
@@ -236,7 +241,7 @@ class PastiLBot(Bot):
     async def _dance_loop(self, emote_id: str, duration: float) -> None:
         while True:
             try:
-                await self.api.emote(emote_id)
+                await asyncio.wait_for(self.api.emote(emote_id), timeout=15)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
