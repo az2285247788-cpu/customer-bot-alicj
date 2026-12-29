@@ -760,7 +760,7 @@ class PastiLBot(Bot):
             # method moves another user (move_to/sit_on move only
             # the bot; paired emotes unavailable). So still TRY
             # one real teleport below; on a rights refusal, fall
-            # back to walking beside the target as a marker.
+            # tell the caller clearly; the bot itself stays put.
             # Fresh server positions for caller and target alike:
             # roster positions have gone stale live before.
             caller_pos = target_entry = None
@@ -895,28 +895,16 @@ class PastiLBot(Bot):
                             if "moderator rights" in str(e).lower():
                                 # Rights refusal (room owner is
                                 # protected, or bot not moderator):
-                                # other spots cannot fix it. Best
-                                # fallback: bot walks beside the
-                                # target and marks the spot, so
-                                # the caller just comes to the bot.
-                                steps = ""
-                                if caller_pos is not None:
-                                    steps = (f" (حدود "
-                                             f"{round(self._dist(caller_pos, target_pos))}"
-                                             f" قدم اون‌طرفه)")
+                                # other spots cannot fix it. Say so
+                                # clearly; the bot does NOT walk
+                                # anywhere (Alireza: bot stays put).
                                 await self._call(
                                     "teleport", self.api.chat(
-                                        f"سرور نمی‌ذاره تلپورتت کنم 😕 "
-                                        f"خودم می‌رم کنار @{target_label}، "
-                                        f"بیا پیشم 👈{steps}"))
-                                beside = Position(
-                                    target_pos.x + 0.8, target_pos.y,
-                                    target_pos.z, target_pos.facing)
-                                ok = await self._call(
-                                    "move", self.api.move_to(beside))
+                                        "مالک روم رو نمی‌تونم تلپورت "
+                                        "کنم 😕 سرور اجازه نمی‌ده"))
                                 print(f"[teleport] 'ببرم @{target_label}'"
-                                      f" fallback walk beside target "
-                                      f"ok={ok}", flush=True)
+                                      f" rights refusal, bot stays",
+                                      flush=True)
                                 return
                             await asyncio.sleep(TAKE_RETRY_DELAY)
                             continue
