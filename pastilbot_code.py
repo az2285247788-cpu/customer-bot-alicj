@@ -32,18 +32,27 @@ Feature 9: bot admins. Only the bot owner can add/remove bot admins
 with "ادمین @username" / "حذف ادمین @username"; "لیست ادمین" lists
 them for everyone. A bot admin can do everything the bot owner can
 do except adding/removing bot admins. The list is saved in state.
+Feature 10: AI chat like the Highrise bots. "هوش مصنوعی روشن" /
+"هوش مصنوعی خاموش" (bot owner / room owner ONLY) toggles
+it per room, saved in state; while on, anyone can ask with a
+leading "!" (e.g. "!سلام خوبی؟") and gets a short Persian reply
+from the same free keyless provider race as the Highrise bot.
 No other features. Token and room come ONLY from env. Never put a
 token here.
 """
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 import math
 import os
 import random
 import re
+import threading
 import time
+import urllib.parse
+import urllib.request
 
 from sukarisebot import Bot, Location, Position, User
 
@@ -108,6 +117,9 @@ DM_FEATURES_TEXT = (
     "🛡️ ادمین ربات — فقط صاحب ربات با «ادمین @username» ادمین "
     "می‌کنه و با «حذف ادمین @username» حذف می‌کنه؛ «لیست ادمین» "
     "لیست ادمین‌ها رو نشون می‌ده\n"
+    "🤖 هوش مصنوعی — با «هوش مصنوعی روشن» فعال می‌شه و با "
+    "«هوش مصنوعی خاموش» غیرفعال؛ وقتی روشنه با ! اول پیام "
+    "ازش بپرس، مثل !سلام خوبی؟\n"
     "\n"
     "میتونی منو رنت کنی ازش 😍"
 )
@@ -168,6 +180,180 @@ def _valid_spot(spot) -> Position | None:
     return Position(x, y, z, facing)
 
 
+
+# ---- feature 10: AI chat, same method as the Highrise bot ----
+# Many free, keyless, OpenAI-compatible hosts RACE in two staggered
+# waves: free tiers limit per network/IP, so one host can be
+# exhausted while others work; first good answer wins.
+# (name, url, model, extra headers); model None = Pollinations GET.
+_AI_WAVE1 = [
+    ("freeai-fast", "https://api.free.ai/v1/chat/completions", "auto-fast", None),
+    ("ch-at", "https://ch.at/v1/chat/completions", "gpt-4o", None),
+    ("kilo-small", "https://api.kilo.ai/api/gateway/chat/completions", "kilo-auto/small", None),
+    ("ovh-oss", "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions", "gpt-oss-120b", None),
+    ("apisfreellm", "https://api.apisfreellm.com/v1/chat/completions", "free-ai", None),
+    ("rewind-qwen", "https://api.rewind.ai/v1/chat/completions/", "qwen/qwen-2.5-7b-instruct", {"Origin": "https://rewind.ai"}),
+]
+_AI_WAVE2 = [
+    ("freeai-chat", "https://api.free.ai/v1/chat/completions", "auto-chat", None),
+    ("kilo-free", "https://api.kilo.ai/api/gateway/chat/completions", "kilo-auto/free", None),
+    ("blockrun", "https://blockrun.ai/api/v1/chat/completions", "nvidia/nemotron-3.5-lightning", None),
+    ("ovh-qwen", "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions", "Qwen3.5-397B-A17B", None),
+    ("rewind-4omini", "https://api.rewind.ai/v1/chat/completions/", "gpt-4o-mini", {"Origin": "https://rewind.ai"}),
+    ("llm7-codestral", "https://api.llm7.io/v1/chat/completions", "codestral-latest", None),
+    ("freeai-mistral", "https://api.free.ai/v1/chat/completions", "mistral", None),
+    ("kilo-openrouter", "https://api.kilo.ai/api/gateway/chat/completions", "openrouter/free", None),
+    ("llm7-oss", "https://api.llm7.io/v1/chat/completions", "gpt-oss:20b", None),
+    ("pollinations", "https://text.pollinations.ai/openai", "openai-fast", None),
+    ("pollinations-get", "https://text.pollinations.ai/", None, None),
+]
+AI_SYSTEM = ("تو ربات ساکورایز علیرضا هستی. فارسی، برادرانه و کوتاه "
+             "جواب بده، حداکثر ۳۵۰ کاراکتر، بدون مارک‌داون.")
+_AI_BAD = ("free limit reached", "payment required", "rate limit",
+           "too many requests", "unauthorized", "api key required",
+           "<html", "<!doctype", "insufficient_quota", "quota exceeded")
+
+
+def _local_answer(q: str) -> str | None:
+    # Instant small-talk/time/math: never depends on an AI host.
+    q = q.strip().translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789"))
+    if q in ("ساعت", "ساعت چنده", "وقت"):
+        return "ساعت " + datetime.datetime.now().strftime("%H:%M") + " هست داداش ⏰"
+    if q in ("تاریخ", "امروز چندمه"):
+        return "امروز " + datetime.date.today().isoformat() + " هست داداش 📅"
+    chat = {"سلام": "سلام داداش ❤️ خوبی؟",
+            "سلام داداش": "سلام عزیزم ❤️",
+            "سلام خوبی؟": "سلام داداش ❤️ خوبم، تو خوبی؟",
+            "سلام خوبی": "سلام داداش ❤️ خوبم، تو خوبی؟",
+            "خوبی": "مرسی داداش، خوبم ❤️ تو خوبی؟",
+            "خوبی؟": "مرسی داداش، خوبم ❤️ تو خوبی؟",
+            "چطوری": "خوبم داداش ❤️ تو چطوری؟",
+            "اسمت چیه": "من ربات علیرضام داداش 🤖",
+            "کی هستی": "ربات علیرضام داداش 🤖",
+            "مرسی": "قربونت داداش ❤️", "ممنون": "قربونت داداش ❤️",
+            "خداحافظ": "خداحافظ داداش ❤️", "بای": "بای داداش ❤️"}
+    if q in chat:
+        return chat[q]
+    m = re.fullmatch(r"([0-9.]+)\s*([+\-*/x×])\s*([0-9.]+)", q)
+    if m and len(q) < 30:
+        a, b = float(m.group(1)), float(m.group(3))
+        op = m.group(2)
+        try:
+            r = {"+": a + b, "-": a - b, "*": a * b, "x": a * b,
+                 "×": a * b, "/": a / b}[op]
+        except Exception:
+            return "تقسیم بر صفر نمی‌شه داداش 😅"
+        return f"{q} = {r:g} داداش ✅"
+    return None
+
+
+def _ai_clean(text) -> str | None:
+    if not isinstance(text, str):
+        return None
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+    text = re.sub(r"[*_`#>]+", "", text).strip()
+    if len(text) < 2 or any(b in text.lower() for b in _AI_BAD):
+        return None
+    return text[:350]
+
+
+def _ai_one(provider, msgs, timeout):
+    name, url, model, extra = provider
+    try:
+        headers = {"User-Agent": "Mozilla/5.0",
+                   "Accept": "application/json"}
+        if extra:
+            headers.update(extra)
+        if model is None:  # Pollinations plain-text GET
+            flat = AI_SYSTEM + "\n" + "\n".join(
+                m["content"] for m in msgs[1:])
+            req = urllib.request.Request(
+                url + urllib.parse.quote(flat[:1500]), headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return _ai_clean(r.read().decode(errors="ignore"))
+        headers["Content-Type"] = "application/json"
+        # Optional own key via env only - never hardcode a key here.
+        key = os.environ.get("AI_API_KEY", "").strip()
+        if key and name == "custom":
+            headers["Authorization"] = "Bearer " + key
+        data = json.dumps({"model": model, "messages": msgs,
+                           "max_tokens": 400,
+                           "temperature": 0.7}).encode()
+        req = urllib.request.Request(url, data=data, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            out = json.loads(r.read().decode(errors="ignore"))
+        msg = (out.get("choices") or [{}])[0].get("message") or {}
+        content = msg.get("content")
+        if isinstance(content, list):
+            content = " ".join(str(c.get("text", ""))
+                               for c in content if isinstance(c, dict))
+        return _ai_clean(content)
+    except Exception as e:
+        print("[ai]", name, e, flush=True)
+        return None
+
+
+def _ai_race(providers, msgs, deadline, per_timeout, stagger=1.2):
+    """Staggered race: provider i fires after i*stagger seconds only
+    if nobody has answered yet; first good answer wins."""
+    import concurrent.futures as _cf
+    done = threading.Event()
+
+    def run(i, provider):
+        if i and done.wait(i * stagger):
+            return None
+        if done.is_set():
+            return None
+        ans = _ai_one(provider, msgs, per_timeout)
+        if ans:
+            done.set()
+        return ans
+
+    pool = _cf.ThreadPoolExecutor(max_workers=max(1, len(providers)))
+    try:
+        futs = [pool.submit(run, i, p) for i, p in enumerate(providers)]
+        end = time.time() + deadline
+        pending = set(futs)
+        while pending and time.time() < end:
+            finished, pending = _cf.wait(
+                pending, timeout=max(0.1, end - time.time()),
+                return_when=_cf.FIRST_COMPLETED)
+            for f in finished:
+                try:
+                    ans = f.result()
+                except Exception:
+                    ans = None
+                if ans:
+                    return ans
+        return None
+    finally:
+        done.set()
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _ai_call(q, history):
+    msgs = ([{"role": "system", "content": AI_SYSTEM}]
+            + list(history or [])
+            + [{"role": "user", "content": q}])
+    wave1 = list(_AI_WAVE1)
+    base = os.environ.get("AI_BASE_URL", "").strip().rstrip("/")
+    if base:  # owner's own gateway, if configured via env
+        wave1.insert(0, ("custom", base + "/chat/completions",
+                         os.environ.get("AI_MODEL", "auto").strip()
+                         or "auto", None))
+    ans = _ai_race(wave1, msgs, deadline=14, per_timeout=12)
+    if ans:
+        return ans
+    ans = _ai_race(_AI_WAVE2, msgs, deadline=18, per_timeout=15)
+    if ans:
+        return ans
+    time.sleep(2)  # brief pause, then one last wave-1 retry
+    ans = _ai_race(wave1, msgs, deadline=12, per_timeout=10, stagger=0.6)
+    if ans:
+        return ans
+    return "داداش الان هوش مصنوعی جواب نمی‌ده، یه کم دیگه بپرس ❤️"
+
+
 class PastiLBot(Bot):
     def __init__(self) -> None:
         super().__init__()
@@ -188,6 +374,9 @@ class PastiLBot(Bot):
         self._greeted: dict[str, float] = {}  # user id -> welcome time
         self._farewelled: dict[str, float] = {}  # user id -> bye time
         self._floor_seen: dict[str, Position] = {}  # last floor pos
+        self._ai_last: dict[str, float] = {}
+        self._ai_hist: dict[str, list] = {}
+        self._ai_sem = asyncio.Semaphore(3)
 
     # ---- place memory: one permanent spot per room ----
     def _load_state(self) -> dict:
@@ -620,6 +809,66 @@ class PastiLBot(Bot):
         parts = raw.split(None, 1)
         cmd = parts[0].lower() if parts else ""
         arg = parts[1].strip() if len(parts) > 1 else ""
+        # Feature 10: AI toggle (bot owner / room owner ONLY, not
+        # bot admins) and "!" questions for everyone while on.
+        # Known "!" commands (spam, dance, outfit, teleport, ...)
+        # keep working: they are excluded here and handled below.
+        ai_text = text.replace("‌", " ")
+        if ai_text in ("هوش مصنوعی روشن", "هوش مصنوعی خاموش"):
+            if not (self._is_bot_owner(user)
+                    or self._is_room_owner(user)):
+                print(f"[ai] toggle denied for {user.username}",
+                      flush=True)
+                return
+            on = ai_text.endswith("روشن")
+            self._room()["ai_on"] = on
+            self._save()
+            reply = ("هوش مصنوعی روشن شد 🤖 با ! اول پیام ازم بپرس"
+                     if on else "هوش مصنوعی خاموش شد 🤖")
+            ok = await self._call("ai", self.api.chat(reply))
+            print(f"[ai] {'on' if on else 'off'} by {user.username} "
+                  f"ok={ok}", flush=True)
+            return
+        raw_msg = (message or "").strip()
+        if raw_msg.startswith("!") and len(raw_msg) > 1:
+            question = raw_msg[1:].strip()
+            q_text = " ".join(question.split()).replace("‌", " ")
+            known = (
+                q_text in ("ربات بیا", "دنس بعدی", "تاس", "جوک",
+                           "لیست ادمین", "شبیه", "stop", "استاپ",
+                           "هوش مصنوعی روشن", "هوش مصنوعی خاموش")
+                or q_text.startswith(("شبیه ", "بیارش ", "ببرم ",
+                                      "ادمین ", "حذف ادمین "))
+                or cmd in ("setspam", "spam", "stopspam"))
+            if question and not known:
+                if not self._room().get("ai_on"):
+                    print(f"[ai] question while off from "
+                          f"{user.username}: {question!r}", flush=True)
+                    await self._call("ai", self.api.chat(
+                        "هوش مصنوعی خاموشه 🤖"))
+                    return
+                q = question.strip(" !؟?،,") or question
+                local = _local_answer(q)
+                if local:  # instant, never waits on AI cooldown
+                    ok = await self._call("ai", self.api.chat(local))
+                    print(f"[ai] local for {user.username} ok={ok}: "
+                          f"{local!r}", flush=True)
+                    return
+                now = time.time()
+                if now - self._ai_last.get(user.id, 0) < 4:
+                    print(f"[ai] cooldown {user.username}", flush=True)
+                    return
+                self._ai_last[user.id] = now
+                async with self._ai_sem:
+                    hist = self._ai_hist.get(user.id, [])[-6:]
+                    ans = await asyncio.to_thread(_ai_call, q, hist)
+                hist = hist + [{"role": "user", "content": q},
+                               {"role": "assistant", "content": ans}]
+                self._ai_hist[user.id] = hist[-6:]
+                ok = await self._call("ai", self.api.chat(ans))
+                print(f"[ai] answer for {user.username} ok={ok}: "
+                      f"{ans!r}", flush=True)
+                return
         # Feature 9: bot admins. Only the bot owner adds/removes;
         # everyone can see the list. Commands exactly as Alireza
         # named them: "ادمین @username", "حذف ادمین @username",
