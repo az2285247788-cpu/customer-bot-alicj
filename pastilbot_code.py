@@ -1,34 +1,53 @@
 """PastiLBot - SukaRise bot, rebuilt from zero with Alireza (@CJ.AZ.1).
 
 Feature 1 only: place memory. "ربات بیا" (bot owner / room owner /
-room admins) brings the bot to the caller and saves that spot for this
-room forever in a JSON file; on startup the bot returns to the saved
-spot of the room it entered. No other features, no chat replies.
-Token and room come ONLY from env. Never put a token in this file.
+room admins / bot admins) brings the bot to the caller and saves that
+spot for this room forever in a JSON file; on startup the bot returns
+to the saved spot of the room it entered. No other features, no chat
+replies. Token and room come ONLY from env. Never put a token here.
 """
 from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import time
 
-from sukarisebot import Bot, Position, User
+from sukarisebot import Bot, Location, Position, User
 
 OWNER_USERNAME = os.environ.get("OWNER_USERNAME", "CJ.AZ.1")
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "PastiLBot")
 STATE_FILE = os.environ.get("STATE_FILE", "state.json")
 ROOM_ID = os.environ.get("SUKARISEBOT_ROOM_ID", "")
+FACINGS = {"FrontRight", "FrontLeft", "BackRight", "BackLeft"}
+
+
+def _valid_spot(spot) -> Position | None:
+    """Return a Position only if the saved spot is sane, else None."""
+    try:
+        x, y, z = float(spot["x"]), float(spot["y"]), float(spot["z"])
+    except Exception:
+        return None
+    if not all(math.isfinite(v) and abs(v) <= 1000 for v in (x, y, z)):
+        return None
+    facing = spot.get("facing", "FrontRight")
+    if facing not in FACINGS:
+        facing = "FrontRight"
+    return Position(x, y, z, facing)
 
 
 class PastiLBot(Bot):
     def __init__(self) -> None:
         super().__init__()
         # SDK registers a built-in !help command; remove it.
-        self._commands._by_name.clear()
-        self._commands._commands.clear()
+        commands = getattr(self, "_commands", None)
+        if commands is not None:
+            commands._by_name.clear()
+            commands._commands.clear()
         self._state = self._load_state()
         self._priv_cache: dict[str, tuple[float, bool]] = {}
+        self._restore_task: asyncio.Task | None = None
 
     # ---- place memory: one permanent spot per room ----
     def _load_state(self) -> dict:
@@ -36,17 +55,23 @@ class PastiLBot(Bot):
             with open(STATE_FILE, encoding="utf-8") as fh:
                 data = json.load(fh)
             if isinstance(data, dict):
-                data.setdefault("rooms", {})
+                if not isinstance(data.get("rooms"), dict):
+                    data["rooms"] = {}
+                if not isinstance(data.get("admins"), list):
+                    data["admins"] = []
                 return data
         except Exception:
             pass
-        return {"rooms": {}}
+        return {"rooms": {}, "admins": []}
 
     def _save(self) -> None:
-        tmp = STATE_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(self._state, fh, ensure_ascii=False)
-        os.replace(tmp, STATE_FILE)
+        try:
+            tmp = STATE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(self._state, fh, ensure_ascii=False)
+            os.replace(tmp, STATE_FILE)
+        except Exception as e:
+            print(f"[place] save failed: {e!r}", flush=True)
 
     def _room_key(self) -> str:
         if ROOM_ID:
@@ -63,7 +88,11 @@ class PastiLBot(Bot):
         return self.session.user_id if self.session else ""
 
     async def _is_privileged(self, user: User) -> bool:
+        # Bot owner, bot admins, room owner, room admins (moderators).
         if user.username.lower() == OWNER_USERNAME.lower():
+            return True
+        if user.username.lower() in [str(a).lower()
+                                      for a in self._state.get("admins", [])]:
             return True
         if self.session is not None and user.id == self.session.room_info.owner_id:
             return True
@@ -73,7 +102,9 @@ class PastiLBot(Bot):
         try:
             priv = await asyncio.wait_for(self.api.privileges(user.id), timeout=15)
             ok = bool(priv.moderator)
-        except Exception:
+        except Exception as e:
+            print(f"[place] privileges check failed for {user.username}: {e!r}",
+                  flush=True)
             ok = False
         self._priv_cache[user.id] = (time.time(), ok)
         return ok
@@ -86,41 +117,101 @@ class PastiLBot(Bot):
             print(f"[{label}] failed: {e!r}", flush=True)
             return False
 
-    async def _go_to_spot(self, dest: Position) -> None:
-        # Walk first, then teleport self exact as the last action so the
-        # bot ends standing exactly on the spot; retry a few times.
-        for attempt in range(3):
-            await self._call("move", self.api.move_to(dest))
-            await asyncio.sleep(2)
-            if await self._call("teleport",
-                                 self.api.teleport_user(self._bot_id, dest)):
-                print("[place] at saved spot", flush=True)
-                return
+    async def _can_teleport(self) -> bool:
+        # Teleporting needs moderator rights; without them the server
+        # rejects it, so only walk. Never let this drop the connection.
+        if not self._bot_id:
+            return False
+        try:
+            priv = await asyncio.wait_for(
+                self.api.privileges(self._bot_id), timeout=15)
+            return bool(priv.moderator)
+        except Exception as e:
+            print(f"[place] own privileges check failed: {e!r}", flush=True)
+            return False
+
+    async def _go_to_spot(self, dest: Position) -> bool:
+        # Walk first; teleport self exact only when allowed, as the
+        # last action so the bot ends standing exactly on the spot.
+        ok = await self._call("move", self.api.move_to(dest))
+        if await self._can_teleport():
+            await asyncio.sleep(1)
+            ok = await self._call(
+                "teleport", self.api.teleport_user(self._bot_id, dest)) or ok
+        print(f"[place] go to spot {'ok' if ok else 'failed'}", flush=True)
+        return ok
+
+    async def _restore(self, dest: Position) -> None:
+        # Give the session a moment to settle, then return to the spot.
+        # Any failure is logged only; it must never drop the connection.
+        try:
             await asyncio.sleep(3)
+            if not await self._go_to_spot(dest):
+                print("[place] restore failed, clearing saved spot",
+                      flush=True)
+                self._room().pop("com_spot", None)
+                self._save()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"[place] restore error: {e!r}", flush=True)
 
     # ---- lifecycle ----
     async def on_start(self, session) -> None:
-        print(f"[bot] online in {session.room_info.room_name}", flush=True)
+        print(f"[bot] online in {session.room_info.room_name} "
+              f"subs={sorted(self._subscriptions())}", flush=True)
         spot = self._room().get("com_spot")
-        if spot:
-            dest = Position(spot["x"], spot["y"], spot["z"],
-                            spot.get("facing", "FrontRight"))
-            asyncio.create_task(self._go_to_spot(dest))
+        if not spot:
+            return
+        dest = _valid_spot(spot)
+        if dest is None:
+            print("[place] saved spot invalid, clearing it", flush=True)
+            self._room().pop("com_spot", None)
+            self._save()
+            return
+        if self._restore_task and not self._restore_task.done():
+            self._restore_task.cancel()
+        self._restore_task = asyncio.create_task(self._restore(dest))
+
+    # Roster tracking: without these handlers the SDK never sends
+    # join/leave/move events and caller positions go stale.
+    async def on_user_join(self, user: User, position: Location) -> None:
+        pass
+
+    async def on_user_leave(self, user: User) -> None:
+        pass
+
+    async def on_user_move(self, user: User, position: Location) -> None:
+        pass
+
+    async def on_error(self, error: Exception, event) -> None:
+        print(f"[bot] error: {error!r}", flush=True)
 
     async def on_chat(self, user: User, message: str) -> None:
-        text = (message or "").strip().lower()
+        print(f"[chat] {user.username}: {message!r}", flush=True)
+        text = " ".join((message or "").strip().lstrip("!").split())
         if text != "ربات بیا":
             return
-        if not await self._is_privileged(user):
-            return
-        entry = self.room.find(user.username)
-        if entry is None or not isinstance(entry.location, Position):
-            return
-        pos = entry.location
-        room = self._room()
-        room["com_spot"] = {"x": pos.x, "y": pos.y, "z": pos.z,
-                            "facing": pos.facing}
-        self._save()
-        print(f"[place] spot saved for {self._room_key()} "
-              f"by {user.username}", flush=True)
-        await self._go_to_spot(pos)
+        try:
+            if not await self._is_privileged(user):
+                print(f"[place] 'ربات بیا' denied for {user.username}",
+                      flush=True)
+                return
+            entry = self.room.find(user.username)
+            if entry is None or not isinstance(entry.location, Position):
+                # Roster may be stale; refresh once and look again.
+                await self._call("refresh", self.refresh_room())
+                entry = self.room.find(user.username)
+            if entry is None or not isinstance(entry.location, Position):
+                print(f"[place] caller {user.username} position not found",
+                      flush=True)
+                return
+            pos = entry.location
+            self._room()["com_spot"] = {"x": pos.x, "y": pos.y, "z": pos.z,
+                                        "facing": pos.facing}
+            self._save()
+            print(f"[place] spot saved for {self._room_key()} "
+                  f"by {user.username}", flush=True)
+            await self._go_to_spot(pos)
+        except Exception as e:
+            print(f"[place] 'ربات بیا' error: {e!r}", flush=True)
