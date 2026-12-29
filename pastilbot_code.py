@@ -251,6 +251,10 @@ class PastiLBot(Bot):
         return self.session is not None and \
             user.id == self.session.room_info.owner_id
 
+    def _is_room_owner(self, user: User) -> bool:
+        return self.session is not None and \
+            user.id == self.session.room_info.owner_id
+
     # ---- feature 2: self-dance cycle ----
     def _start_dance(self) -> None:
         self._stop_dance()
@@ -747,6 +751,21 @@ class PastiLBot(Bot):
             target_name = move_cmd[len(verb):].strip().lstrip("@").strip()
             if not target_name:
                 return
+            if not bring and self._is_room_owner(user):
+                # Live: bot IS a room moderator and "بیارش" works,
+                # but the server refuses every teleport OF the room
+                # owner with the misleading "needs moderator rights"
+                # error. SDK: the bot follows the same rules as a
+                # human moderator, who cannot move/punish the room
+                # owner. No other teleport parameter exists, so say
+                # it plainly instead of retrying 36 times.
+                print(f"[teleport] 'ببرم' caller {user.username} is "
+                      f"room owner; server cannot teleport owner",
+                      flush=True)
+                await self._call("teleport", self.api.chat(
+                    "مالک روم رو نمی‌تونم تلپورت کنم 😕 "
+                    "سرور اجازه نمی‌ده"))
+                return
             # Fresh server positions for caller and target alike:
             # roster positions have gone stale live before.
             caller_pos = target_entry = None
@@ -878,6 +897,14 @@ class PastiLBot(Bot):
                                   f"z={dest.z} refused: "
                                   f"{type(e).__name__}: {e} ({e!r})",
                                   flush=True)
+                            if "moderator rights" in str(e).lower():
+                                # Retrying other spots cannot fix a
+                                # rights refusal; say it plainly.
+                                await self._call(
+                                    "teleport", self.api.chat(
+                                        "مدیر روم نیستم، "
+                                        "نشد ببرمت 😕"))
+                                return
                             await asyncio.sleep(TAKE_RETRY_DELAY)
                             continue
                         # Ack is not arrival: verify caller position.
