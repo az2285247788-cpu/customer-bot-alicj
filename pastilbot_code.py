@@ -19,7 +19,8 @@ Feature 5: welcome/goodbye. On join the bot greets the player in
 room chat with the room name; on leave it says goodbye. Never to
 itself, never duplicated.
 Feature 6: outfit copy. "شبیه @username" copies that player's skin
-onto the bot; bare "شبیه" copies the caller's (bot owner ONLY).
+onto the bot; bare "شبیه" copies the caller's (bot owner / room
+owner ONLY).
 Feature 7: dice and jokes for everyone. "تاس" rolls 1-6, "جوک"
 tells a random one of the 119 jokes.
 Feature 8: bring/take. "بیارش @username" teleports that player to
@@ -684,10 +685,10 @@ class PastiLBot(Bot):
             self._stop_dance()
             print(f"[dance] stopped by {user.username}", flush=True)
             return
-        # Feature 6: outfit copy (bot owner ONLY).
+        # Feature 6: outfit copy (bot owner / room owner ONLY).
         shabih = text.replace("‌", " ")
         if shabih == "شبیه" or shabih.startswith("شبیه "):
-            if user.username.lower() != OWNER_USERNAME.lower():
+            if not self._is_owner(user):
                 print(f"[outfit] 'شبیه' denied for {user.username}",
                       flush=True)
                 return
