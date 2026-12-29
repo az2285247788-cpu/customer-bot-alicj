@@ -51,7 +51,7 @@ class PastiLBot(Bot):
         self._state = self._load_state()
         self._priv_cache: dict[str, tuple[float, bool]] = {}
         self._restore_task: asyncio.Task | None = None
-        self._restore_done = False  # True only once arrival is verified
+        self._restore_gen = 0  # increments on every (re)connect
         self._seen: dict[str, tuple[float, Location]] = {}
         self._move_lock = asyncio.Lock()
 
@@ -208,12 +208,20 @@ class PastiLBot(Bot):
         print("[place] walk failed to verify arrival", flush=True)
         return None
 
-    async def _restore(self, dest: Position) -> None:
-        # Return to the bot's OWN saved standing spot after (re)start.
-        # Arrival means verified own position within ARRIVE_TOL of the
-        # exact dest with matching facing. NEVER clear the saved spot.
+    async def _restore(self, dest: Position, gen: int) -> None:
+        # Return to the bot's OWN saved standing spot after EVERY
+        # (re)connect: live, the server ended the connection right
+        # after a verified restore, the bot respawned at the room
+        # entrance, and a one-shot "already arrived" flag left it
+        # there. Arrival means verified own position within
+        # ARRIVE_TOL of the exact dest with matching facing.
+        # NEVER clear the saved spot.
         try:
             for attempt in range(1, 6):
+                if gen != self._restore_gen:
+                    print("[place] restore superseded by reconnect",
+                          flush=True)
+                    return
                 await asyncio.sleep(RESTORE_DELAYS[0] if attempt == 1 else RESTORE_DELAYS[1])
                 own = await self._own_position()
                 if own is not None:
@@ -225,14 +233,12 @@ class PastiLBot(Bot):
                     if d <= ARRIVE_TOL and own.facing == dest.facing:
                         print("[place] restore arrived (verified)",
                               flush=True)
-                        self._restore_done = True
                         return
                 reached = await self._go_to_spot(dest)
                 if reached is not None and \
                         self._dist(reached, dest) <= ARRIVE_TOL:
                     print("[place] restore arrived (verified)",
                           flush=True)
-                    self._restore_done = True
                     return
                 print(f"[place] restore attempt {attempt} not at "
                       f"exact spot yet", flush=True)
@@ -247,10 +253,10 @@ class PastiLBot(Bot):
     async def on_start(self, session) -> None:
         print(f"[bot] online in {session.room_info.room_name} "
               f"subs={sorted(self._subscriptions())}", flush=True)
-        if self._restore_done:
-            print("[place] restore already arrived, skipping",
-                  flush=True)
-            return
+        # Every entry into the room re-checks the saved spot, even
+        # after a reconnect that followed a verified restore.
+        self._restore_gen += 1
+        gen = self._restore_gen
         spot = self._room().get("com_spot")
         print(f"[place] restore check room={self._room_key()} "
               f"spot={spot!r}", flush=True)
@@ -264,7 +270,7 @@ class PastiLBot(Bot):
             return
         if self._restore_task and not self._restore_task.done():
             self._restore_task.cancel()
-        self._restore_task = asyncio.create_task(self._restore(dest))
+        self._restore_task = asyncio.create_task(self._restore(dest, gen))
 
     # Roster tracking: without these handlers the SDK never sends
     # join/leave/move events and caller positions go stale.
