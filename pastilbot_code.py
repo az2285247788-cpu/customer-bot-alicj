@@ -54,6 +54,8 @@ MOVE_SETTLE = 2.0
 SPAM_MIN_INTERVAL = 5  # seconds; faster spam risks a ban
 SPAM_MAX_INTERVAL = 3600
 SPAM_DEFAULT_INTERVAL = 15
+TAKE_RETRY_DELAY = 0.6  # between "ببرم" teleport attempts
+TAKE_RATE_WAIT = 3.0  # teleport rate-limit cooldown before retry pass
 
 # Alireza's chosen self-dance cycle, in his exact order.
 SELF_DANCES = [
@@ -178,6 +180,7 @@ class PastiLBot(Bot):
         self._spam_task: asyncio.Task | None = None
         self._greeted: dict[str, float] = {}  # user id -> welcome time
         self._farewelled: dict[str, float] = {}  # user id -> bye time
+        self._floor_seen: dict[str, Position] = {}  # last floor pos
 
     # ---- place memory: one permanent spot per room ----
     def _load_state(self) -> dict:
@@ -496,6 +499,8 @@ class PastiLBot(Bot):
     async def on_user_join(self, user: User, position: Location) -> None:
         already_here = user.id in self._seen
         self._seen[user.id] = (time.time(), position)
+        if isinstance(position, Position):
+            self._floor_seen[user.id] = position
         if self._is_self(user) or already_here:
             return
         if time.time() - self._greeted.get(user.id, 0) < 30:
@@ -535,6 +540,8 @@ class PastiLBot(Bot):
 
     async def on_user_move(self, user: User, position: Location) -> None:
         self._seen[user.id] = (time.time(), position)
+        if isinstance(position, Position):
+            self._floor_seen[user.id] = position
         if user.username.lower() == OWNER_USERNAME.lower():
             print(f"[place] move event {user.username}: {position!r}",
                   flush=True)
@@ -779,30 +786,127 @@ class PastiLBot(Bot):
                     caller_pos = seen[1]
             target_pos = target_entry.location \
                 if isinstance(target_entry.location, Position) else None
+            if target_pos is not None:
+                self._floor_seen[target_entry.user.id] = target_pos
+            elif not bring:
+                # Sitting target: location is an AnchorPosition with
+                # no floor coordinates; use last known floor spot.
+                target_pos = self._floor_seen.get(target_entry.user.id)
+                print(f"[teleport] 'ببرم @{target_label}' target "
+                      f"sitting, last floor pos={target_pos!r}",
+                      flush=True)
             if bring:
                 move_id, dest = target_entry.user.id, caller_pos
-            else:
-                move_id, dest = user.id, target_pos
-            if dest is None:
-                print(f"[teleport] '{verb} @{target_label}' no "
+                if dest is None:
+                    print(f"[teleport] 'بیارش @{target_label}' no "
+                          f"destination position", flush=True)
+                    await self._call("teleport", self.api.chat(
+                        "نشد بیارمش 😕"))
+                    return
+                try:
+                    await asyncio.wait_for(
+                        self.api.teleport_user(move_id, dest), timeout=15)
+                except Exception as e:
+                    print(f"[teleport] 'بیارش @{target_label}' by "
+                          f"{user.username} refused: {e!r}", flush=True)
+                    await self._call("teleport", self.api.chat(
+                        "نشد بیارمش 😕"))
+                    return
+                print(f"[teleport] 'بیارش @{target_label}' by "
+                      f"{user.username} ok", flush=True)
+                await self._call("teleport", self.api.chat(
+                    f"@{target_label} رو آوردم پیشت ✅"))
+                return
+            # "ببرم": live, "بیارش" worked but one exact teleport of
+            # the caller onto the target was refused. Try beside the
+            # target first (exact spot is occupied), then exact,
+            # farther offsets and floor height; log the server's
+            # exact error per attempt; wait out a possible teleport
+            # rate limit and retry once with fresh positions; verify
+            # the caller really arrived near the target.
+            if target_pos is None:
+                print(f"[teleport] 'ببرم @{target_label}' no "
                       f"destination position", flush=True)
                 await self._call("teleport", self.api.chat(
-                    "نشد بیارمش 😕" if bring else "نشد ببرمت 😕"))
+                    "نشد ببرمت 😕"))
                 return
-            try:
-                await asyncio.wait_for(
-                    self.api.teleport_user(move_id, dest), timeout=15)
-            except Exception as e:
-                print(f"[teleport] '{verb} @{target_label}' by "
-                      f"{user.username} refused: {e!r}", flush=True)
-                await self._call("teleport", self.api.chat(
-                    "نشد بیارمش 😕" if bring else "نشد ببرمت 😕"))
-                return
-            print(f"[teleport] '{verb} @{target_label}' by "
-                  f"{user.username} ok", flush=True)
-            await self._call("teleport", self.api.chat(
-                f"@{target_label} رو آوردم پیشت ✅" if bring
-                else f"بردمت پیش @{target_label} ✅"))
+            print(f"[teleport] 'ببرم @{target_label}' by "
+                  f"{user.username} caller_pos={caller_pos!r} "
+                  f"target_pos={target_pos!r}", flush=True)
+            offsets = [(0.8, 0.0), (-0.8, 0.0), (0.0, 0.8), (0.0, -0.8),
+                       (0.0, 0.0), (1.2, 1.2), (-1.2, 1.2),
+                       (1.2, -1.2), (-1.2, -1.2)]
+            for pass_no in (1, 2):
+                if pass_no == 2:
+                    await asyncio.sleep(TAKE_RATE_WAIT)
+                    try:
+                        fresh = await asyncio.wait_for(
+                            self.api.list_room_users(), timeout=15)
+                        for entry in fresh:
+                            self._seen[entry.user.id] = (
+                                time.time(), entry.location)
+                            if isinstance(entry.location, Position):
+                                self._floor_seen[entry.user.id] = \
+                                    entry.location
+                            if entry.user.id == target_entry.user.id and \
+                                    isinstance(entry.location, Position):
+                                target_pos = entry.location
+                    except Exception as e:
+                        print(f"[teleport] 'ببرم' refresh failed: "
+                              f"{e!r}", flush=True)
+                    print(f"[teleport] 'ببرم @{target_label}' retry "
+                          f"pass, target_pos={target_pos!r}",
+                          flush=True)
+                heights = [target_pos.y]
+                if target_pos.y != 0.0:
+                    heights.append(0.0)
+                attempt = 0
+                for y in heights:
+                    for dx, dz in offsets:
+                        attempt += 1
+                        dest = Position(target_pos.x + dx, y,
+                                        target_pos.z + dz,
+                                        target_pos.facing)
+                        try:
+                            await asyncio.wait_for(
+                                self.api.teleport_user(user.id, dest),
+                                timeout=15)
+                        except Exception as e:
+                            print(f"[teleport] 'ببرم @{target_label}' "
+                                  f"pass={pass_no} attempt={attempt} "
+                                  f"dest x={dest.x} y={dest.y} "
+                                  f"z={dest.z} refused: "
+                                  f"{type(e).__name__}: {e} ({e!r})",
+                                  flush=True)
+                            await asyncio.sleep(TAKE_RETRY_DELAY)
+                            continue
+                        # Ack is not arrival: verify caller position.
+                        arrived = None
+                        try:
+                            fresh = await asyncio.wait_for(
+                                self.api.list_room_users(), timeout=15)
+                            for entry in fresh:
+                                if entry.user.id == user.id and \
+                                        isinstance(entry.location,
+                                                   Position):
+                                    arrived = entry.location
+                        except Exception as e:
+                            print(f"[teleport] 'ببرم' verify failed: "
+                                  f"{e!r}", flush=True)
+                        print(f"[teleport] 'ببرم @{target_label}' "
+                              f"pass={pass_no} attempt={attempt} "
+                              f"dest x={dest.x} y={dest.y} z={dest.z} "
+                              f"ack, caller now={arrived!r}",
+                              flush=True)
+                        if arrived is None or \
+                                self._dist(arrived, target_pos) <= 2.0:
+                            await self._call("teleport", self.api.chat(
+                                f"بردمت پیش @{target_label} ✅"))
+                            return
+                        await asyncio.sleep(TAKE_RETRY_DELAY)
+            print(f"[teleport] 'ببرم @{target_label}' by "
+                  f"{user.username} all attempts refused", flush=True)
+            await self._call("teleport", self.api.chat("نشد ببرمت 😕"))
             return
         if text != "ربات بیا":
             return
