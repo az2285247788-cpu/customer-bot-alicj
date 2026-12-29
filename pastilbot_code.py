@@ -22,6 +22,8 @@ STATE_FILE = os.environ.get("STATE_FILE", "state.json")
 ROOM_ID = os.environ.get("SUKARISEBOT_ROOM_ID", "")
 FACINGS = {"FrontRight", "FrontLeft", "BackRight", "BackLeft"}
 RESTORE_DELAYS = (3, 5, 4)  # first wait, retry wait, walk settle wait
+ARRIVE_TOL = 0.4  # strict: dist 1.66 once falsely counted as arrived
+MOVE_SETTLE = 2.0
 
 
 def _valid_spot(spot) -> Position | None:
@@ -123,29 +125,6 @@ class PastiLBot(Bot):
             print(f"[{label}] failed: {e!r}", flush=True)
             return False
 
-    async def _go_to_spot(self, dest: Position) -> bool:
-        # Walk ONLY, one move at a time. Exact caller Position first
-        # (the object the server itself reported), then nearby offsets,
-        # then the same points with floor height y=0. Teleporting the
-        # bot made the server end the connection, so it stays removed.
-        targets = [dest]
-        for dx, dz in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0),
-                       (-1.0, -1.0), (1.5, 0.0), (-1.5, 0.0)]:
-            targets.append(Position(dest.x + dx, dest.y, dest.z + dz,
-                                    dest.facing))
-        if dest.y != 0.0:
-            targets += [Position(t.x, 0.0, t.z, t.facing) for t in targets]
-        async with self._move_lock:
-            for target in targets:
-                print(f"[place] walk to x={target.x} y={target.y} "
-                      f"z={target.z}", flush=True)
-                if await self._call("move", self.api.move_to(target)):
-                    print("[place] walk ok", flush=True)
-                    return True
-                await asyncio.sleep(1.0)
-        print("[place] walk failed on all targets", flush=True)
-        return False
-
     async def _own_position(self) -> Position | None:
         try:
             fresh = await asyncio.wait_for(
@@ -163,11 +142,76 @@ class PastiLBot(Bot):
     def _dist(a: Position, b: Position) -> float:
         return math.hypot(a.x - b.x, a.z - b.z)
 
+    async def _go_to_spot(self, dest: Position) -> Position | None:
+        # Walk ONLY, one move at a time, and VERIFY real position from
+        # the server after each walk: ack alone is not arrival, and a
+        # loose tolerance once declared "arrived" 1.66 away while the
+        # bot visibly stood elsewhere. Exact dest first, then small
+        # offsets, then midpoint multi-step. Returns the bot's real
+        # final Position when verified within ARRIVE_TOL of a target
+        # (with dest facing), else None. Teleport stays removed: it
+        # made the server end the connection.
+        targets = [dest]
+        for dx, dz in [(0.7, 0.0), (-0.7, 0.0), (0.0, 0.7), (0.0, -0.7),
+                       (1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)]:
+            targets.append(Position(dest.x + dx, dest.y, dest.z + dz,
+                                    dest.facing))
+        if dest.y != 0.0:
+            targets += [Position(t.x, 0.0, t.z, t.facing) for t in targets]
+        async with self._move_lock:
+            own = await self._own_position()
+            print(f"[place] own before walk: {own!r} dest x={dest.x} "
+                  f"y={dest.y} z={dest.z} facing={dest.facing}",
+                  flush=True)
+            if own is not None and self._dist(own, dest) <= ARRIVE_TOL \
+                    and own.facing == dest.facing:
+                print("[place] already at dest", flush=True)
+                return own
+            for target in targets:
+                print(f"[place] walk to x={target.x} y={target.y} "
+                      f"z={target.z} facing={target.facing}", flush=True)
+                if not await self._call("move", self.api.move_to(target)):
+                    await asyncio.sleep(1.0)
+                    continue
+                await asyncio.sleep(MOVE_SETTLE)
+                own = await self._own_position()
+                print(f"[place] own after walk: {own!r}", flush=True)
+                if own is not None and \
+                        self._dist(own, target) <= ARRIVE_TOL:
+                    if own.facing != dest.facing:
+                        # nudge in place to apply facing
+                        await self._call("move", self.api.move_to(
+                            Position(own.x, own.y, own.z, dest.facing)))
+                        await asyncio.sleep(MOVE_SETTLE)
+                        own = await self._own_position() or own
+                    print(f"[place] walk verified at x={own.x} "
+                          f"z={own.z} facing={own.facing}", flush=True)
+                    return own
+                print("[place] walk ack but not there yet", flush=True)
+            # multi-step: midpoint then dest
+            own = await self._own_position()
+            if own is not None:
+                mid = Position((own.x + dest.x) / 2, dest.y,
+                               (own.z + dest.z) / 2, dest.facing)
+                print(f"[place] multi-step via x={mid.x} z={mid.z}",
+                      flush=True)
+                if await self._call("move", self.api.move_to(mid)):
+                    await asyncio.sleep(MOVE_SETTLE)
+                    if await self._call("move", self.api.move_to(dest)):
+                        await asyncio.sleep(MOVE_SETTLE)
+                        own = await self._own_position()
+                        print(f"[place] own after multi-step: {own!r}",
+                              flush=True)
+                        if own is not None and \
+                                self._dist(own, dest) <= ARRIVE_TOL:
+                            return own
+        print("[place] walk failed to verify arrival", flush=True)
+        return None
+
     async def _restore(self, dest: Position) -> None:
-        # Return to the saved spot after (re)start. Walk ack alone is
-        # not arrival (path can be blocked), so verify own position
-        # and retry a few times with pauses. NEVER clear the saved
-        # spot on failure: memory must survive restarts.
+        # Return to the bot's OWN saved standing spot after (re)start.
+        # Arrival means verified own position within ARRIVE_TOL of the
+        # exact dest with matching facing. NEVER clear the saved spot.
         try:
             for attempt in range(1, 6):
                 await asyncio.sleep(RESTORE_DELAYS[0] if attempt == 1 else RESTORE_DELAYS[1])
@@ -175,25 +219,23 @@ class PastiLBot(Bot):
                 if own is not None:
                     d = self._dist(own, dest)
                     print(f"[place] restore attempt {attempt}: own "
-                          f"x={own.x} z={own.z} dest x={dest.x} "
-                          f"z={dest.z} dist={d:.2f}", flush=True)
-                    if d <= 2.0:
-                        print("[place] restore arrived", flush=True)
+                          f"x={own.x} z={own.z} facing={own.facing} "
+                          f"dest x={dest.x} z={dest.z} "
+                          f"facing={dest.facing} dist={d:.2f}", flush=True)
+                    if d <= ARRIVE_TOL and own.facing == dest.facing:
+                        print("[place] restore arrived (verified)",
+                              flush=True)
                         self._restore_done = True
                         return
-                else:
-                    print(f"[place] restore attempt {attempt}: own "
-                          f"position unknown, walking anyway",
+                reached = await self._go_to_spot(dest)
+                if reached is not None and \
+                        self._dist(reached, dest) <= ARRIVE_TOL:
+                    print("[place] restore arrived (verified)",
                           flush=True)
-                await self._go_to_spot(dest)
-                await asyncio.sleep(RESTORE_DELAYS[2])
-                own = await self._own_position()
-                if own is not None and self._dist(own, dest) <= 2.0:
-                    print("[place] restore arrived", flush=True)
                     self._restore_done = True
                     return
-                print(f"[place] restore attempt {attempt} not arrived "
-                      f"yet", flush=True)
+                print(f"[place] restore attempt {attempt} not at "
+                      f"exact spot yet", flush=True)
             print("[place] restore gave up this run, spot kept",
                   flush=True)
         except asyncio.CancelledError:
@@ -287,12 +329,19 @@ class PastiLBot(Bot):
                 return
             if self._restore_task and not self._restore_task.done():
                 self._restore_task.cancel()
-            self._room()["com_spot"] = {"x": pos.x, "y": pos.y, "z": pos.z,
-                                        "facing": pos.facing}
+            print(f"[place] caller spot x={pos.x} y={pos.y} z={pos.z} "
+                  f"facing={pos.facing}; walking there, then saving "
+                  f"the BOT's own final standing spot", flush=True)
+            reached = await self._go_to_spot(pos)
+            final = reached or await self._own_position() or pos
+            self._room()["com_spot"] = {"x": final.x, "y": final.y,
+                                        "z": final.z,
+                                        "facing": final.facing}
             self._save()
-            print(f"[place] spot saved for {self._room_key()} "
-                  f"by {user.username} at x={pos.x} y={pos.y} z={pos.z}",
+            print(f"[place] bot standing spot saved for "
+                  f"{self._room_key()} by {user.username} at "
+                  f"x={final.x} y={final.y} z={final.z} "
+                  f"facing={final.facing} verified={reached is not None}",
                   flush=True)
-            await self._go_to_spot(pos)
         except Exception as e:
             print(f"[place] 'ربات بیا' error: {e!r}", flush=True)
