@@ -1,10 +1,14 @@
 """PastiLBot - SukaRise bot, rebuilt from zero with Alireza (@CJ.AZ.1).
 
-Feature 1 only: place memory. "ربات بیا" (bot owner / room owner /
+Feature 1: place memory. "ربات بیا" (bot owner / room owner /
 room admins / bot admins) brings the bot to the caller and saves that
 spot for this room forever in a JSON file; on startup the bot returns
-to the saved spot of the room it entered. No other features, no chat
-replies. Token and room come ONLY from env. Never put a token here.
+to the saved spot of the room it entered.
+Feature 2: self-dance. "دنس بعدی" (bot owner / room owner ONLY)
+cycles Alireza's 7 dances; the choice is saved per room and resumes
+after restart once the bot is back at its spot. "stop"/"استاپ" stops.
+No other features, no chat replies. Token and room come ONLY from
+env. Never put a token here.
 """
 from __future__ import annotations
 
@@ -24,6 +28,25 @@ FACINGS = {"FrontRight", "FrontLeft", "BackRight", "BackLeft"}
 RESTORE_DELAYS = (3, 5, 4)  # first wait, retry wait, walk settle wait
 ARRIVE_TOL = 0.4  # strict: dist 1.66 once falsely counted as arrived
 MOVE_SETTLE = 2.0
+
+# Alireza's chosen self-dance cycle, in his exact order.
+SELF_DANCES = [
+    ("فلوس 🕺", "dance-floss", 15),
+    ("معنوی ✨", "dance-spiritual", 15),
+    ("نشسته باز 🧘", "sit-open", 20),
+    ("نشسته لم‌داده 😌", "sit-idle-laidBack", 20),
+    ("گوست 👻", "emote-ghost-idle", 19.6),
+    ("نشسته بهاری 🌸", "sit-idle-springSun", 20),
+    ("نشسته بامزه 🧸", "sit-idle-cute", 20),
+]
+
+
+def _dance_index(room: dict) -> int:
+    saved = room.get("self_dance")
+    for i, (_, emote_id, _) in enumerate(SELF_DANCES):
+        if saved == emote_id:
+            return i
+    return 0
 
 
 def _valid_spot(spot) -> Position | None:
@@ -54,6 +77,7 @@ class PastiLBot(Bot):
         self._restore_gen = 0  # increments on every (re)connect
         self._seen: dict[str, tuple[float, Location]] = {}
         self._move_lock = asyncio.Lock()
+        self._dance_task: asyncio.Task | None = None
 
     # ---- place memory: one permanent spot per room ----
     def _load_state(self) -> dict:
@@ -116,6 +140,45 @@ class PastiLBot(Bot):
             ok = False
         self._priv_cache[user.id] = (time.time(), ok)
         return ok
+
+    def _is_owner(self, user: User) -> bool:
+        # Dance commands: bot owner and room owner ONLY.
+        if user.username.lower() == OWNER_USERNAME.lower():
+            return True
+        return self.session is not None and \
+            user.id == self.session.room_info.owner_id
+
+    # ---- feature 2: self-dance cycle ----
+    def _start_dance(self) -> None:
+        self._stop_dance()
+        room = self._room()
+        idx = _dance_index(room)
+        room["self_dance"] = SELF_DANCES[idx][1]
+        self._save()
+        self._dance_task = asyncio.create_task(self._dance_loop(idx))
+
+    def _stop_dance(self) -> None:
+        if self._dance_task and not self._dance_task.done():
+            self._dance_task.cancel()
+        self._dance_task = None
+
+    async def _dance_loop(self, idx: int) -> None:
+        name, emote_id, duration = SELF_DANCES[idx]
+        try:
+            # Let place-memory restore finish first so walking and
+            # emoting never fight; then dance at the saved spot.
+            restore = self._restore_task
+            if restore is not None and not restore.done():
+                try:
+                    await asyncio.shield(restore)
+                except Exception:
+                    pass
+            while True:
+                ok = await self._call("dance", self.api.emote(emote_id))
+                print(f"[dance] {name} ({emote_id}) ok={ok}", flush=True)
+                await asyncio.sleep(max(duration, 2.0) if ok else 5)
+        except asyncio.CancelledError:
+            raise
 
     async def _call(self, label: str, coro) -> bool:
         try:
@@ -261,16 +324,22 @@ class PastiLBot(Bot):
         print(f"[place] restore check room={self._room_key()} "
               f"spot={spot!r}", flush=True)
         if not spot:
+            if self._room().get("self_dance_on", True):
+                self._start_dance()
             return
         dest = _valid_spot(spot)
         if dest is None:
             print("[place] saved spot invalid, clearing it", flush=True)
             self._room().pop("com_spot", None)
             self._save()
+            if self._room().get("self_dance_on", True):
+                self._start_dance()
             return
         if self._restore_task and not self._restore_task.done():
             self._restore_task.cancel()
         self._restore_task = asyncio.create_task(self._restore(dest, gen))
+        if self._room().get("self_dance_on", True):
+            self._start_dance()
 
     # Roster tracking: without these handlers the SDK never sends
     # join/leave/move events and caller positions go stale.
@@ -292,6 +361,31 @@ class PastiLBot(Bot):
     async def on_chat(self, user: User, message: str) -> None:
         print(f"[chat] {user.username}: {message!r}", flush=True)
         text = " ".join((message or "").strip().lstrip("!").split())
+        if text == "دنس بعدی":
+            if not self._is_owner(user):
+                print(f"[dance] 'دنس بعدی' denied for {user.username}",
+                      flush=True)
+                return
+            room = self._room()
+            idx = (_dance_index(room) + 1) % len(SELF_DANCES)
+            room["self_dance"] = SELF_DANCES[idx][1]
+            room["self_dance_on"] = True
+            self._save()
+            print(f"[dance] next by {user.username}: "
+                  f"{SELF_DANCES[idx][0]} ({SELF_DANCES[idx][1]})",
+                  flush=True)
+            self._start_dance()
+            return
+        if text.lower() in ("stop", "استاپ"):
+            if not self._is_owner(user):
+                print(f"[dance] stop denied for {user.username}",
+                      flush=True)
+                return
+            self._room()["self_dance_on"] = False
+            self._save()
+            self._stop_dance()
+            print(f"[dance] stopped by {user.username}", flush=True)
+            return
         if text != "ربات بیا":
             return
         try:
@@ -338,7 +432,11 @@ class PastiLBot(Bot):
             print(f"[place] caller spot x={pos.x} y={pos.y} z={pos.z} "
                   f"facing={pos.facing}; walking there, then saving "
                   f"the BOT's own final standing spot", flush=True)
+            was_dancing = self._room().get("self_dance_on", True)
+            self._stop_dance()
             reached = await self._go_to_spot(pos)
+            if was_dancing:
+                self._start_dance()
             final = reached or await self._own_position() or pos
             self._room()["com_spot"] = {"x": final.x, "y": final.y,
                                         "z": final.z,
