@@ -48,6 +48,7 @@ class PastiLBot(Bot):
         self._state = self._load_state()
         self._priv_cache: dict[str, tuple[float, bool]] = {}
         self._restore_task: asyncio.Task | None = None
+        self._restore_done = False  # restore once per process, never loop
 
     # ---- place memory: one permanent spot per room ----
     def _load_state(self) -> dict:
@@ -117,29 +118,24 @@ class PastiLBot(Bot):
             print(f"[{label}] failed: {e!r}", flush=True)
             return False
 
-    async def _can_teleport(self) -> bool:
-        # Teleporting needs moderator rights; without them the server
-        # rejects it, so only walk. Never let this drop the connection.
-        if not self._bot_id:
-            return False
-        try:
-            priv = await asyncio.wait_for(
-                self.api.privileges(self._bot_id), timeout=15)
-            return bool(priv.moderator)
-        except Exception as e:
-            print(f"[place] own privileges check failed: {e!r}", flush=True)
-            return False
-
     async def _go_to_spot(self, dest: Position) -> bool:
-        # Walk first; teleport self exact only when allowed, as the
-        # last action so the bot ends standing exactly on the spot.
-        ok = await self._call("move", self.api.move_to(dest))
-        if await self._can_teleport():
-            await asyncio.sleep(1)
-            ok = await self._call(
-                "teleport", self.api.teleport_user(self._bot_id, dest)) or ok
-        print(f"[place] go to spot {'ok' if ok else 'failed'}", flush=True)
-        return ok
+        # Walk ONLY. Teleporting the bot onto the caller's exact spot
+        # made the server end the connection right after "go to spot
+        # ok" (live log, every time), so self-teleport is removed.
+        # Try nearby offsets so the bot stands next to the caller,
+        # not exactly on top of them.
+        offsets = [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0),
+                   (1.5, 0.0), (-1.5, 0.0), (0.0, 1.5), (0.0, -1.5)]
+        for dx, dz in offsets:
+            target = Position(dest.x + dx, dest.y, dest.z + dz, dest.facing)
+            print(f"[place] walk to x={target.x} y={target.y} z={target.z}",
+                  flush=True)
+            if await self._call("move", self.api.move_to(target)):
+                print("[place] walk ok", flush=True)
+                return True
+            await asyncio.sleep(0.5)
+        print("[place] walk failed on all offsets", flush=True)
+        return False
 
     async def _restore(self, dest: Position) -> None:
         # Give the session a moment to settle, then return to the spot.
@@ -160,6 +156,11 @@ class PastiLBot(Bot):
     async def on_start(self, session) -> None:
         print(f"[bot] online in {session.room_info.room_name} "
               f"subs={sorted(self._subscriptions())}", flush=True)
+        if self._restore_done:
+            print("[place] restore already tried this run, skipping",
+                  flush=True)
+            return
+        self._restore_done = True
         spot = self._room().get("com_spot")
         if not spot:
             return
