@@ -44,7 +44,7 @@ HELP_TEXT = (
     "— فقط مالک و ادمین‌ها —\n"
     "!دنس بعدی - عوض کردن دنس ربات 🕺 | stop - توقف دنس 🛑\n"
     "@PastiLBot com - ربات میاد پیشت و جاش رو برای همین روم همیشگی ذخیره می‌کنه 🧠\n"
-    "com @username - آوردن پلیر پیش خودت 🚀 | go @username - رفتن ربات پیش پلیر 🚀\n"
+    "com @username - آوردن پلیر پیش خودت 🚀 | go @username - مالک و ادمین‌ها میرن پیش پلیر (ربات نمیره) 🚀\n"
     "بشین پیشم - ربات کنار تو روی مبل می‌شینه 🛋 | بشین @username - کنار اون پلیر می‌شینه\n"
     "lok @username - قفل کردن پلیر 🔒 | onlok @username - باز کردن قفل 🔓\n"
     "shot @username - ساکت کردن پلیر 🔇 | shot @username 5 - ساکت کردن ۵ دقیقه | onshot @username - باز کردنش 🔊\n"
@@ -517,9 +517,7 @@ class PastiLBot(Bot):
                 await self._reply(f"@{target_name} تو روم نیست", sink)
                 return True
             if first == "go":
-                pos = self._pos_of(target_name)
-                if pos:
-                    await self._call("go", self.api.move_to(pos))
+                await self._go_command(target, target_name)
             elif first == "com":
                 pos = self._pos_of(user.username)
                 if pos:
@@ -665,6 +663,34 @@ class PastiLBot(Bot):
                 await self._call("point", self.api.move_to(dest))
             return True
         return False
+
+    async def _go_command(self, target: User, target_name: str) -> None:
+        # go @username: room owner + bot owner + room/bot admins teleport
+        # to the target together; the bot itself stays where it is
+        # (caller already checked privileged in _handle).
+        pos = self._pos_of(target_name)
+        if pos is None:
+            print(f"[go] no position for @{target_name}", flush=True)
+            return
+        movers: list[tuple[str, str]] = []  # (user_id, username)
+        seen: set[str] = {target.id}
+        for entry in self.room.users():
+            u = entry.user
+            if u.id in seen or u.id == self._bot_id:
+                continue
+            if await self._is_privileged(u):
+                seen.add(u.id)
+                movers.append((u.id, u.username))
+        offsets = [(0.0, 0.0), (0.6, 0.0), (-0.6, 0.0), (0.0, 0.6),
+                   (0.0, -0.6), (0.6, 0.6), (-0.6, 0.6), (0.6, -0.6),
+                   (-0.6, -0.6)]
+        for i, (uid, name) in enumerate(movers):
+            dx, dz = offsets[i % len(offsets)]
+            dest = Position(pos.x + dx, pos.y, pos.z + dz, pos.facing)
+            # _call logs the error; one failure never stops the rest.
+            await self._call("go", self.api.teleport_user(uid, dest))
+        print(f"[go] moved {[n for _, n in movers]} to @{target_name}",
+              flush=True)
 
     async def _sit_command(self, user: User, parts: list[str], sink) -> bool:
         # SukaRise-native: sit on the furniture anchor next to a player.
