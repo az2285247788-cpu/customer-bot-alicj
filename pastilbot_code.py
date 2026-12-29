@@ -1,10 +1,10 @@
 """PastiLBot - SukaRise bot, rebuilt from zero with Alireza (@CJ.AZ.1).
 
-Feature 1: place memory. "ربات بیا" (bot owner / room owner ONLY)
+Feature 1: place memory. "ربات بیا" (bot owner / room owner / bot admins)
 brings the bot to the caller and saves that
 spot for this room forever in a JSON file; on startup the bot returns
 to the saved spot of the room it entered.
-Feature 2: self-dance. "دنس بعدی" (bot owner / room owner ONLY)
+Feature 2: self-dance. "دنس بعدی" (bot owner / room owner / bot admins)
 cycles Alireza's 7 dances; the choice is saved per room and resumes
 after restart once the bot is back at its spot. "stop"/"استاپ" stops.
 Feature 3: DM menu. In private messages ONLY, any text gets
@@ -20,7 +20,7 @@ room chat with the room name; on leave it says goodbye. Never to
 itself, never duplicated.
 Feature 6: outfit copy. "شبیه @username" copies that player's skin
 onto the bot; bare "شبیه" copies the caller's (bot owner / room
-owner ONLY).
+owner / bot admins).
 Feature 7: dice and jokes for everyone. "تاس" rolls 1-6, "جوک"
 tells a random one of the 119 jokes.
 Feature 8: bring/take. "بیارش @username" teleports that player to
@@ -28,6 +28,10 @@ the caller; "ببرم @username" teleports the caller to that player
 (bot owner / room owner / room admins / bot admins). Teleporting
 needs the bot to be a room moderator; if the server refuses, the
 bot says so in room chat.
+Feature 9: bot admins. Only the bot owner can add/remove bot admins
+with "ادمین @username" / "حذف ادمین @username"; "لیست ادمین" lists
+them for everyone. A bot admin can do everything the bot owner can
+do except adding/removing bot admins. The list is saved in state.
 No other features. Token and room come ONLY from env. Never put a
 token here.
 """
@@ -101,6 +105,9 @@ DM_FEATURES_TEXT = (
     "😂 جوک — با «جوک» برات جوک می‌گم\n"
     "🚶 بیارش و ببرم — با «بیارش @username» اون پلیر رو میارم پیشت "
     "و با «ببرم @username» تو رو می‌برم پیش اون پلیر\n"
+    "🛡️ ادمین ربات — فقط صاحب ربات با «ادمین @username» ادمین "
+    "می‌کنه و با «حذف ادمین @username» حذف می‌کنه؛ «لیست ادمین» "
+    "لیست ادمین‌ها رو نشون می‌ده\n"
     "\n"
     "میتونی منو رنت کنی ازش 😍"
 )
@@ -226,8 +233,7 @@ class PastiLBot(Bot):
         # Bot owner, bot admins, room owner, room admins (moderators).
         if user.username.lower() == OWNER_USERNAME.lower():
             return True
-        if user.username.lower() in [str(a).lower()
-                                      for a in self._state.get("admins", [])]:
+        if self._is_bot_admin(user):
             return True
         if self.session is not None and user.id == self.session.room_info.owner_id:
             return True
@@ -244,9 +250,20 @@ class PastiLBot(Bot):
         self._priv_cache[user.id] = (time.time(), ok)
         return ok
 
+    def _is_bot_owner(self, user: User) -> bool:
+        return user.username.lower() == OWNER_USERNAME.lower()
+
+    def _is_bot_admin(self, user: User) -> bool:
+        return user.username.lower() in [str(a).lower()
+                                          for a in
+                                          self._state.get("admins", [])]
+
     def _is_owner(self, user: User) -> bool:
-        # Dance commands: bot owner and room owner ONLY.
-        if user.username.lower() == OWNER_USERNAME.lower():
+        # Owner-level commands (ربات بیا / دنس بعدی / شبیه): bot
+        # owner, room owner, and bot admins. A bot admin can do
+        # everything the bot owner can do except adding/removing
+        # bot admins (feature 9).
+        if self._is_bot_owner(user) or self._is_bot_admin(user):
             return True
         return self.session is not None and \
             user.id == self.session.room_info.owner_id
@@ -603,6 +620,74 @@ class PastiLBot(Bot):
         parts = raw.split(None, 1)
         cmd = parts[0].lower() if parts else ""
         arg = parts[1].strip() if len(parts) > 1 else ""
+        # Feature 9: bot admins. Only the bot owner adds/removes;
+        # everyone can see the list. Commands exactly as Alireza
+        # named them: "ادمین @username", "حذف ادمین @username",
+        # "لیست ادمین".
+        admin_text = text.replace("‌", " ")
+        if admin_text == "لیست ادمین":
+            admins = [str(a) for a in self._state.get("admins", [])]
+            if admins:
+                reply = "🛡️ ادمین‌های ربات: " + "، ".join(
+                    f"@{a}" for a in admins)
+            else:
+                reply = "🛡️ ربات ادمین نداره"
+            ok = await self._call("admin", self.api.chat(reply))
+            print(f"[admin] list by {user.username} ok={ok}: "
+                  f"{admins!r}", flush=True)
+            return
+        add_admin = admin_text.startswith("ادمین ")
+        remove_admin = admin_text.startswith("حذف ادمین ")
+        if add_admin or remove_admin:
+            if not self._is_bot_owner(user):
+                print(f"[admin] denied for {user.username}", flush=True)
+                return
+            prefix = "حذف ادمین " if remove_admin else "ادمین "
+            target_name = admin_text[len(prefix):].strip() \
+                .lstrip("@").strip()
+            if not target_name:
+                return
+            # Canonical case from the room when the player is here;
+            # otherwise keep the typed name so the owner can add
+            # someone who is not in the room right now.
+            try:
+                fresh = await asyncio.wait_for(
+                    self.api.list_room_users(), timeout=15)
+                for entry in fresh:
+                    self._seen[entry.user.id] = (time.time(),
+                                                  entry.location)
+                    if entry.user.username.lower() == \
+                            target_name.lower():
+                        target_name = entry.user.username
+            except Exception as e:
+                print(f"[admin] roster failed: {e!r}", flush=True)
+            admins = self._state.setdefault("admins", [])
+            existing = next((a for a in admins
+                             if str(a).lower() == target_name.lower()),
+                            None)
+            if add_admin:
+                if target_name.lower() in (OWNER_USERNAME.lower(),
+                                           BOT_USERNAME.lower()):
+                    reply = f"@{target_name} خودش صاحب/خود رباته 😄"
+                elif existing is not None:
+                    reply = f"@{existing} از قبل ادمین رباته 🛡️"
+                else:
+                    admins.append(target_name)
+                    self._save()
+                    reply = f"@{target_name} ادمین ربات شد 🛡️"
+                print(f"[admin] add @{target_name} by "
+                      f"{user.username}: {reply!r}", flush=True)
+            else:
+                if existing is None:
+                    reply = f"@{target_name} ادمین ربات نیست 😕"
+                else:
+                    admins.remove(existing)
+                    self._save()
+                    reply = f"@{existing} از ادمینی ربات حذف شد 🛡️"
+                print(f"[admin] remove @{target_name} by "
+                      f"{user.username}: {reply!r}", flush=True)
+            await self._call("admin", self.api.chat(reply))
+            return
         if cmd in ("setspam", "spam", "stopspam"):
             if not await self._is_privileged(user):
                 print(f"[spam] {cmd} denied for {user.username}",
@@ -685,7 +770,7 @@ class PastiLBot(Bot):
             self._stop_dance()
             print(f"[dance] stopped by {user.username}", flush=True)
             return
-        # Feature 6: outfit copy (bot owner / room owner ONLY).
+        # Feature 6: outfit copy (bot owner / room owner / bot admins).
         shabih = text.replace("‌", " ")
         if shabih == "شبیه" or shabih.startswith("شبیه "):
             if not self._is_owner(user):
@@ -939,7 +1024,7 @@ class PastiLBot(Bot):
         if text != "ربات بیا":
             return
         try:
-            # Bot owner and room owner ONLY (no admins).
+            # Bot owner, room owner and bot admins (no room admins).
             if not self._is_owner(user):
                 print(f"[place] 'ربات بیا' denied for {user.username}",
                       flush=True)
