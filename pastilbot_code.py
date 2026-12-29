@@ -1,6 +1,6 @@
 """PastiLBot - SukaRise bot, rebuilt from zero with Alireza (@CJ.AZ.1).
 
-Feature 1 only: place memory. "@PastiLBot com" (bot owner / room owner /
+Feature 1 only: place memory. "ربات بیا" (bot owner / room owner /
 room admins) brings the bot to the caller and saves that spot for this
 room forever in a JSON file; on startup the bot returns to the saved
 spot of the room it entered. No other features, no chat replies.
@@ -109,8 +109,7 @@ class PastiLBot(Bot):
 
     async def on_chat(self, user: User, message: str) -> None:
         text = (message or "").strip().lower()
-        if text not in (f"@{BOT_USERNAME.lower()} com",
-                        f"@{BOT_USERNAME.lower()}com"):
+        if text != "ربات بیا":
             return
         if not await self._is_privileged(user):
             return
