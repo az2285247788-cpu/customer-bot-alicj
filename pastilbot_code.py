@@ -18,6 +18,9 @@ saved per room and resume after restart. Minimum interval 5s.
 Feature 5: welcome/goodbye. On join the bot greets the player in
 room chat with the room name; on leave it says goodbye. Never to
 itself, never duplicated.
+Feature 6: outfit copy. "شبیه @username" copies that player's skin
+onto the bot; bare "شبیه" copies the caller's (bot owner / room
+owner / room admins / bot admins).
 No other features. Token and room come ONLY from env. Never put a
 token here.
 """
@@ -79,6 +82,7 @@ DM_FEATURES_TEXT = (
     "با stopspam متوقفش کن\n"
     "👋 خوش‌آمدگویی و خداحافظی — وقتی وارد روم می‌شی بهت خوش‌آمد "
     "می‌گم و وقتی می‌ری خداحافظی می‌کنم\n"
+    "👕 شبیه بقیه شدن — با «شبیه @username» اسکینم کپی اون پلیر می‌شه\n"
     "\n"
     "میتونی منو رنت کنی ازش 😍"
 )
@@ -643,6 +647,55 @@ class PastiLBot(Bot):
             self._save()
             self._stop_dance()
             print(f"[dance] stopped by {user.username}", flush=True)
+            return
+        # Feature 6: outfit copy (privileged roles, like "ربات بیا").
+        shabih = text.replace("‌", " ")
+        if shabih == "شبیه" or shabih.startswith("شبیه "):
+            if not await self._is_privileged(user):
+                print(f"[outfit] 'شبیه' denied for {user.username}",
+                      flush=True)
+                return
+            target_name = shabih[len("شبیه"):].strip().lstrip("@").strip()
+            target_id, target_label = user.id, user.username
+            if target_name:
+                target_id, target_label = "", target_name
+                try:
+                    fresh = await asyncio.wait_for(
+                        self.api.list_room_users(), timeout=15)
+                    for entry in fresh:
+                        self._seen[entry.user.id] = (time.time(),
+                                                      entry.location)
+                        if entry.user.username.lower() == \
+                                target_name.lower():
+                            target_id = entry.user.id
+                            target_label = entry.user.username
+                except Exception as e:
+                    print(f"[outfit] roster failed: {e!r}", flush=True)
+                if not target_id:
+                    found = self.room.find(target_name)
+                    if found is not None:
+                        target_id = found.user.id
+                        target_label = found.user.username
+                if not target_id:
+                    print(f"[outfit] @{target_name} not in room",
+                          flush=True)
+                    await self._call("outfit", self.api.chat(
+                        f"@{target_name} تو روم نیست، نشد 😕"))
+                    return
+            try:
+                items = await asyncio.wait_for(
+                    self.api.outfit_of(target_id), timeout=15)
+                await asyncio.wait_for(self.api.wear(items), timeout=15)
+            except Exception as e:
+                print(f"[outfit] copy @{target_label} failed: {e!r}",
+                      flush=True)
+                await self._call("outfit", self.api.chat(
+                    f"نشد اسکینم شبیه @{target_label} بشه 😕"))
+                return
+            print(f"[outfit] copied @{target_label} by {user.username} "
+                  f"({len(items)} items)", flush=True)
+            await self._call("outfit", self.api.chat(
+                f"اسکینم شبیه @{target_label} شد 👕"))
             return
         if text != "ربات بیا":
             return
