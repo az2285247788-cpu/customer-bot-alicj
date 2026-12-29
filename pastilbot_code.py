@@ -62,10 +62,6 @@ other private message.
 Feature 16: teleport a player to a point. Privileged roles can
 write "p1 @username" / "g1 @username" (up to 9) to teleport that
 player to the saved point.
-Feature 17: gold tip, bot owner ONLY. "تیپ ۱۰۰ @username" tips
-that player 100 gold from the bot wallet (Persian or Latin
-digits; other amounts are sent as several gold bars). If the
-wallet balance is not enough, the bot says so clearly.
 No other features. Token and room come ONLY from env. Never put a
 token here.
 """
@@ -102,15 +98,6 @@ TAKE_RATE_WAIT = 3.0  # teleport rate-limit cooldown before retry pass
 LOCK_TOL = 0.3  # locked player farther than this is returned
 LOCK_RETURN_THROTTLE = 0.5  # min seconds between return teleports
 LOCK_POLL_INTERVAL = 2.0  # backup roster check for locked players
-TIP_MAX = 1_000_000  # largest single "تیپ" command, in gold
-TIP_DELAY = 0.25  # pause between gold bars (tip rate limit)
-# Gold bars the server accepts for tips: (recipient gold, bar id).
-# The sender pays a little more than the recipient gets (fee).
-GOLD_BARS = [(10000, "gold_bar_10k"), (5000, "gold_bar_5000"),
-             (1000, "gold_bar_1k"), (500, "gold_bar_500"),
-             (100, "gold_bar_100"), (50, "gold_bar_50"),
-             (10, "gold_bar_10"), (5, "gold_bar_5"),
-             (1, "gold_bar_1")]
 
 # Alireza's chosen self-dance cycle, in his exact order.
 SELF_DANCES = [
@@ -175,8 +162,6 @@ DM_FEATURES_TEXT = (
     "پیوی من هم کار می‌کنه\n"
     "📍 تلپورت پلیر به نقطه — مالک‌ها و ادمین‌ها با p1 @username "
     "یا g1 @username اون پلیر رو می‌برن به اون نقطه\n"
-    "💛 تیپ گلد — فقط صاحب ربات با «تیپ ۱۰۰ @username» به اون "
-    "پلیر گلد تیپ می‌کنه\n"
     "\n"
     "میتونی منو رنت کنی ازش 😍"
 )
@@ -220,7 +205,6 @@ HELP_CHUNKS = [
     "📍 p1 @username / g1 @username — اون پلیر رو ببر به اون نقطه",
     "— فقط مالک ربات —\n"
     "🛡️ ادمین @username / حذف ادمین @username\n"
-    "💛 تیپ ۱۰۰ @username — به اون پلیر ۱۰۰ گلد تیپ کن\n"
     "— فقط مالک ربات و مالک روم —\n"
     "🤖 هوش مصنوعی روشن / هوش مصنوعی خاموش",
 ]
@@ -275,7 +259,7 @@ def _is_command(message: str) -> bool:
         return True
     if text.startswith(("شبیه ", "بیارش ", "ببرم ", "ادمین ",
                         "حذف ادمین ", "قفل ", "حذف قفل ",
-                        "setspam ", "spam ", "تیپ ")):
+                        "setspam ", "spam ")):
         return True
     if re.fullmatch(r"set[pg][1-9]", text.lower()):
         return True
@@ -283,17 +267,6 @@ def _is_command(message: str) -> bool:
         return True
     # "!" question for the AI (feature 10), like in room chat.
     return raw.startswith("!") and len(raw) > 1
-
-
-def _tip_bars(amount: int) -> list[tuple[int, str]]:
-    """Split a tip amount into the gold bars the server accepts."""
-    bars = []
-    left = amount
-    for value, bar in GOLD_BARS:
-        while left >= value:
-            bars.append((value, bar))
-            left -= value
-    return bars
 
 
 def _dance_index(room: dict) -> int:
@@ -654,7 +627,7 @@ class PastiLBot(Bot):
         if text in ("هوش مصنوعی روشن", "هوش مصنوعی خاموش"):
             return self._is_bot_owner(user) or \
                 self._is_room_owner(user)
-        if text.startswith(("ادمین ", "حذف ادمین ", "تیپ ")):
+        if text.startswith(("ادمین ", "حذف ادمین ")):
             return self._is_bot_owner(user)
         if text in ("ربات بیا", "دنس بعدی", "stop", "استاپ",
                     "شبیه") or text.startswith("شبیه "):
@@ -1459,7 +1432,7 @@ class PastiLBot(Bot):
                            "هوش مصنوعی روشن", "هوش مصنوعی خاموش")
                 or q_text.startswith(("شبیه ", "بیارش ", "ببرم ",
                                       "ادمین ", "حذف ادمین ",
-                                      "قفل ", "حذف قفل ", "تیپ "))
+                                      "قفل ", "حذف قفل "))
                 or cmd in ("setspam", "spam", "stopspam"))
             if question and not known:
                 if not self._room().get("ai_on"):
@@ -1490,116 +1463,6 @@ class PastiLBot(Bot):
                 print(f"[ai] answer for {user.username} ok={ok}: "
                       f"{ans!r}", flush=True)
                 return
-        # Feature 17: gold tip, bot owner ONLY (it is the bot's
-        # gold). "تیپ ۱۰۰ @username" tips that player 100 gold;
-        # Persian/Latin digits; amounts the server has no single
-        # gold bar for are sent as several bars.
-        tip_text = _command_text(message)
-        if tip_text.startswith("تیپ "):
-            if not self._is_bot_owner(user):
-                print(f"[tip] denied for {user.username}",
-                      flush=True)
-                return
-            tip_match = re.fullmatch(
-                r"تیپ\s+([0-9][0-9,٬]*)\s+@?(\S+)", tip_text)
-            if not tip_match:
-                await self._call("tip", self._reply_coro(
-                    "اینجوری بنویس: تیپ ۱۰۰ @username 💛"))
-                return
-            amount = int(tip_match.group(1).replace(",", "")
-                         .replace("٬", ""))
-            target_name = tip_match.group(2).strip()
-            if amount <= 0 or amount > TIP_MAX:
-                await self._call("tip", self._reply_coro(
-                    f"مبلغ تیپ باید بین ۱ تا {TIP_MAX:,} گلد باشه 💛"))
-                return
-            target_user = None
-            try:
-                fresh = await asyncio.wait_for(
-                    self.api.list_room_users(), timeout=15)
-                for entry in fresh:
-                    self._seen[entry.user.id] = (time.time(),
-                                                  entry.location)
-                    self._remember_user(entry.user, save=False)
-                    if entry.user.username.lower() == \
-                            target_name.lower():
-                        target_user = entry.user
-            except Exception as e:
-                print(f"[tip] roster failed: {e!r}", flush=True)
-            if target_user is None:
-                found = self.room.find(target_name)
-                if found is not None:
-                    target_user = found.user
-            if target_user is None:
-                print(f"[tip] @{target_name} not in room",
-                      flush=True)
-                await self._call("tip", self._reply_coro(
-                    f"@{target_name} تو روم نیست، نشد تیپ کنم 😕"))
-                return
-            label = target_user.username
-            if self._is_self(target_user):
-                await self._call("tip", self._reply_coro(
-                    "به خودم نمی‌تونم تیپ کنم 😕"))
-                return
-            bars = _tip_bars(amount)
-            try:
-                balance = await asyncio.wait_for(
-                    self.api.gold(), timeout=15)
-            except Exception as e:
-                print(f"[tip] gold check failed: {e!r}", flush=True)
-                await self._call("tip", self._reply_coro(
-                    "نشد موجودی گلد ربات رو چک کنم 😕"))
-                return
-            # The sender pays a fee on top of each bar (e.g. 11
-            # gold for a 10 bar); for multi-bar tips require the
-            # estimated total first so a tip never half-sends.
-            needed = amount if len(bars) == 1 else \
-                math.ceil(amount * 1.1)
-            if balance < needed:
-                print(f"[tip] insufficient: balance={balance} "
-                      f"amount={amount} needed~{needed}",
-                      flush=True)
-                await self._call("tip", self._reply_coro(
-                    f"گلد ربات کافی نیست 😕 موجودی: {balance:,} گلد، "
-                    f"برای تیپ {amount:,} گلد حدود {needed:,} گلد "
-                    f"لازمه"))
-                return
-            sent = 0
-            for value, bar in bars:
-                try:
-                    paid = await asyncio.wait_for(
-                        self.api.tip(target_user.id, bar), timeout=15)
-                except Exception as e:
-                    print(f"[tip] {bar} to @{label} failed after "
-                          f"{sent}: {e!r}", flush=True)
-                    if sent:
-                        reply = (f"فقط {sent:,} گلد به @{label} تیپ "
-                                 f"شد، بقیه‌اش نشد 😕")
-                    else:
-                        reply = f"نشد به @{label} تیپ کنم 😕"
-                    await self._call("tip", self._reply_coro(reply))
-                    return
-                if not paid:
-                    print(f"[tip] insufficient funds mid-tip: "
-                          f"sent={sent} amount={amount}",
-                          flush=True)
-                    if sent:
-                        reply = (f"فقط {sent:,} گلد به @{label} تیپ "
-                                 f"شد، گلد ربات تموم شد 😕")
-                    else:
-                        reply = (f"گلد ربات کافی نیست 😕 موجودی: "
-                                 f"{balance:,} گلد")
-                    await self._call("tip", self._reply_coro(reply))
-                    return
-                sent += value
-                if sent < amount:
-                    await asyncio.sleep(TIP_DELAY)
-            print(f"[tip] {amount} gold to @{label} by "
-                  f"{user.username} bars={[b for _, b in bars]}",
-                  flush=True)
-            await self._call("tip", self._reply_coro(
-                f"به @{label} مقدار {amount:,} گلد تیپ شد 💛"))
-            return
         # Feature 13: lock/unlock a player (privileged roles).
         # "قفل @username" locks them where they stand; every move
         # away teleports them back (see _enforce_lock).
