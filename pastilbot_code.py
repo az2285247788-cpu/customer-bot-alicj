@@ -23,6 +23,11 @@ onto the bot; bare "شبیه" copies the caller's (bot owner / room
 owner / room admins / bot admins).
 Feature 7: dice and jokes for everyone. "تاس" rolls 1-6, "جوک"
 tells a random one of the 119 jokes.
+Feature 8: bring/take. "بیارش @username" teleports that player to
+the caller; "ببرم @username" teleports the caller to that player
+(bot owner / room owner / room admins / bot admins). Teleporting
+needs the bot to be a room moderator; if the server refuses, the
+bot says so in room chat.
 No other features. Token and room come ONLY from env. Never put a
 token here.
 """
@@ -92,6 +97,8 @@ DM_FEATURES_TEXT = (
     "👕 شبیه بقیه شدن — با «شبیه @username» اسکینم کپی اون پلیر می‌شه\n"
     "🎲 تاس — با «تاس» برات تاس می‌ندازم\n"
     "😂 جوک — با «جوک» برات جوک می‌گم\n"
+    "🚶 بیارش و ببرم — با «بیارش @username» اون پلیر رو میارم پیشت "
+    "و با «ببرم @username» تو رو می‌برم پیش اون پلیر\n"
     "\n"
     "میتونی منو رنت کنی ازش 😍"
 )
@@ -715,6 +722,87 @@ class PastiLBot(Bot):
                   f"({len(items)} items)", flush=True)
             await self._call("outfit", self.api.chat(
                 f"اسکینم شبیه @{target_label} شد 👕"))
+            return
+        # Feature 8: bring/take (privileged roles, like "ربات بیا").
+        # "بیارش @username" teleports that player to the caller;
+        # "ببرم @username" teleports the caller to that player.
+        # SDK teleport_user needs the bot to be a room MODERATOR
+        # (designer alone is not enough); a server refusal is
+        # reported in room chat instead of failing silently.
+        move_cmd = text.replace("‌", " ")
+        if move_cmd.startswith(("بیارش ", "ببرم ")):
+            bring = move_cmd.startswith("بیارش ")
+            verb = "بیارش" if bring else "ببرم"
+            if not await self._is_privileged(user):
+                print(f"[teleport] '{verb}' denied for {user.username}",
+                      flush=True)
+                return
+            target_name = move_cmd[len(verb):].strip().lstrip("@").strip()
+            if not target_name:
+                return
+            # Fresh server positions for caller and target alike:
+            # roster positions have gone stale live before.
+            caller_pos = target_entry = None
+            try:
+                fresh = await asyncio.wait_for(
+                    self.api.list_room_users(), timeout=15)
+                for entry in fresh:
+                    self._seen[entry.user.id] = (time.time(),
+                                                  entry.location)
+                    if entry.user.id == user.id and \
+                            isinstance(entry.location, Position):
+                        caller_pos = entry.location
+                    if entry.user.username.lower() == target_name.lower():
+                        target_entry = entry
+            except Exception as e:
+                print(f"[teleport] roster failed: {e!r}", flush=True)
+            if target_entry is None:
+                found = self.room.find(target_name)
+                if found is not None:
+                    target_entry = found
+            if target_entry is None:
+                print(f"[teleport] @{target_name} not in room",
+                      flush=True)
+                await self._call("teleport", self.api.chat(
+                    f"@{target_name} تو روم نیست، نشد 😕"))
+                return
+            target_label = target_entry.user.username
+            if bring and self._is_self(target_entry.user):
+                # Never teleport the bot itself: place memory owns
+                # where the bot stands ("ربات بیا" moves it).
+                await self._call("teleport", self.api.chat(
+                    "منو نمی‌تونم بیارم، بنویس «ربات بیا» 😕"))
+                return
+            if caller_pos is None:
+                seen = self._seen.get(user.id)
+                if seen and isinstance(seen[1], Position):
+                    caller_pos = seen[1]
+            target_pos = target_entry.location \
+                if isinstance(target_entry.location, Position) else None
+            if bring:
+                move_id, dest = target_entry.user.id, caller_pos
+            else:
+                move_id, dest = user.id, target_pos
+            if dest is None:
+                print(f"[teleport] '{verb} @{target_label}' no "
+                      f"destination position", flush=True)
+                await self._call("teleport", self.api.chat(
+                    "نشد بیارمش 😕" if bring else "نشد ببرمت 😕"))
+                return
+            try:
+                await asyncio.wait_for(
+                    self.api.teleport_user(move_id, dest), timeout=15)
+            except Exception as e:
+                print(f"[teleport] '{verb} @{target_label}' by "
+                      f"{user.username} refused: {e!r}", flush=True)
+                await self._call("teleport", self.api.chat(
+                    "نشد بیارمش 😕" if bring else "نشد ببرمت 😕"))
+                return
+            print(f"[teleport] '{verb} @{target_label}' by "
+                  f"{user.username} ok", flush=True)
+            await self._call("teleport", self.api.chat(
+                f"@{target_label} رو آوردم پیشت ✅" if bring
+                else f"بردمت پیش @{target_label} ✅"))
             return
         if text != "ربات بیا":
             return
