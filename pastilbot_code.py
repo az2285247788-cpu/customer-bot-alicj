@@ -46,6 +46,15 @@ admins / bot admins only. "setp1".."setp9" / "setg1".."setg9"
 disables p/g teleport, "روشن تلپورت" enables it (privileged
 only). Points and on/off are saved per room. The server refuses
 teleporting the room owner; the bot says so clearly.
+Feature 13: lock like Highrise lok. "قفل @username" (bot owner /
+room owner / room admins / bot admins) locks that player in place:
+whenever they move away, the bot teleports them back to the spot
+where they were locked. "حذف قفل @username" frees them. Locks are
+saved per room. The server refuses teleporting the room owner, so
+locking the room owner is refused with a clear message.
+Feature 14: status for everyone. "وضعیت" reports the room name,
+AI on/off, teleport on/off, spam on/off and other short useful
+info (dance, points set, locked players, bot admins, owner).
 No other features. Token and room come ONLY from env. Never put a
 token here.
 """
@@ -134,6 +143,10 @@ DM_FEATURES_TEXT = (
     "g1 تا g9 مخصوص مالک‌ها و ادمین‌هاست؛ با setp1 و setg1 نقطه "
     "تنظیم می‌شه؛ «خاموش تلپورت» و «روشن تلپورت» تلپورت رو "
     "خاموش و روشن می‌کنه\n"
+    "🔒 قفل کردن پلیر — با «قفل @username» اون پلیر قفل می‌شه و "
+    "نمی‌تونه راه بره؛ با «حذف قفل @username» آزاد می‌شه\n"
+    "📊 وضعیت — بنویس «وضعیت» تا بگم تو چه رومی‌ام و هوش مصنوعی، "
+    "تلپورت و اسپم روشنن یا خاموش\n"
     "\n"
     "میتونی منو رنت کنی ازش 😍"
 )
@@ -159,6 +172,7 @@ HELP_CHUNKS = [
     "🤖 !سؤالت — وقتی هوش مصنوعی روشنه ازش بپرس\n"
     "📍 p1 تا p9 — تلپورت به اون نقطه (برای همه)",
     "🛡️ لیست ادمین — لیست ادمین‌های ربات\n"
+    "📊 وضعیت — وضعیت ربات و روم رو می‌گم\n"
     "💌 پیوی ربات — منوی قیمت رنت و قابلیت‌ها",
     "— مالک‌ها و ادمین‌ها —\n"
     "🧠 ربات بیا — میام پیشت و جام رو ذخیره می‌کنم\n"
@@ -166,6 +180,8 @@ HELP_CHUNKS = [
     "👕 شبیه @username — اسکینم کپی اون پلیر می‌شه",
     "🚶 بیارش @username — اون پلیر رو میارم پیشت\n"
     "🚶 ببرم @username — تو رو می‌برم پیش اون پلیر\n"
+    "🔒 قفل @username — اون پلیر قفل می‌شه، نمی‌تونه راه بره\n"
+    "🔓 حذف قفل @username — اون پلیر آزاد می‌شه\n"
     "📣 setspam متن / spam 15 / stopspam — اسپم",
     "📍 g1 تا g9 — تلپورت مخصوص مالک‌ها و ادمین‌ها\n"
     "📍 setp1 و setg1 — تنظیم نقطه p1 و g1 (تا ۹)\n"
@@ -417,6 +433,7 @@ class PastiLBot(Bot):
         self._ai_last: dict[str, float] = {}
         self._ai_hist: dict[str, list] = {}
         self._ai_sem = asyncio.Semaphore(3)
+        self._lock_last: dict[str, float] = {}  # lock return throttle
 
     # ---- place memory: one permanent spot per room ----
     def _load_state(self) -> dict:
@@ -751,6 +768,11 @@ class PastiLBot(Bot):
         self._seen[user.id] = (time.time(), position)
         if isinstance(position, Position):
             self._floor_seen[user.id] = position
+        # A locked player who rejoins goes straight back to the
+        # locked spot.
+        if not self._is_self(user):
+            self._lock_last.pop(user.id, None)
+            await self._enforce_lock(user, position)
         if self._is_self(user) or already_here:
             return
         if time.time() - self._greeted.get(user.id, 0) < 30:
@@ -788,6 +810,39 @@ class PastiLBot(Bot):
         ok = await self._call("goodbye", self.api.chat(text))
         print(f"[goodbye] {user.username} ok={ok}", flush=True)
 
+    # ---- feature 13: lock (قفل), like Highrise lok ----
+    def _locked(self) -> dict:
+        locked = self._room().setdefault("locked", {})
+        if not isinstance(locked, dict):
+            locked = self._room()["locked"] = {}
+        return locked
+
+    async def _enforce_lock(self, user: User,
+                            position: Location) -> None:
+        # Locked player moved away: teleport them back to the spot
+        # where they were locked. Throttled so move-event bursts and
+        # a refusing server cannot make the bot spam teleports.
+        if self._is_self(user) or not isinstance(position, Position):
+            return
+        spot = _valid_spot(self._locked().get(user.id))
+        if spot is None or self._dist(position, spot) <= ARRIVE_TOL:
+            return
+        now = time.time()
+        if now - self._lock_last.get(user.id, 0) < 1.0:
+            return
+        self._lock_last[user.id] = now
+        try:
+            await asyncio.wait_for(
+                self.api.teleport_user(user.id, spot), timeout=15)
+            print(f"[lock] @{user.username} moved to "
+                  f"x={position.x} z={position.z}, returned to "
+                  f"x={spot.x} z={spot.z}", flush=True)
+        except Exception as e:
+            # e.g. bot not moderator: keep the lock, back off longer.
+            self._lock_last[user.id] = now + 4.0
+            print(f"[lock] return of @{user.username} refused: {e!r}",
+                  flush=True)
+
     async def on_user_move(self, user: User, position: Location) -> None:
         self._seen[user.id] = (time.time(), position)
         if isinstance(position, Position):
@@ -795,6 +850,7 @@ class PastiLBot(Bot):
         if user.username.lower() == OWNER_USERNAME.lower():
             print(f"[place] move event {user.username}: {position!r}",
                   flush=True)
+        await self._enforce_lock(user, position)
 
     async def on_error(self, error: Exception, event) -> None:
         print(f"[bot] error: {error!r}", flush=True)
@@ -876,6 +932,51 @@ class PastiLBot(Bot):
                 print(f"[help] chunk for {user.username} ok={ok}",
                       flush=True)
                 await asyncio.sleep(0.4)
+            return
+        # Feature 14: status for everyone.
+        if text.replace("‌", " ") == "وضعیت":
+            room = self._room()
+            room_name = ""
+            if self.session is not None:
+                room_name = (self.session.room_info.room_name
+                             or "").strip()
+            room_name = re.sub(r"<#[0-9A-Fa-f]{3,8}>", "", room_name)
+            room_name = " ".join(room_name.split()) or "نامشخص"
+            def on_off(value):
+                return "روشن ✅" if value else "خاموش ❌"
+            dance_name = SELF_DANCES[_dance_index(room)][0]
+            if not room.get("self_dance_on", True):
+                dance_name += " (متوقف)"
+            points = room.get("points") or {}
+            points_set = sorted(points) if isinstance(points, dict) \
+                else []
+            locked = room.get("locked") or {}
+            locked_names = [str(v.get("username", "?"))
+                            for v in locked.values()
+                            if isinstance(v, dict)] \
+                if isinstance(locked, dict) else []
+            admins = [str(a) for a in self._state.get("admins", [])]
+            spam_line = on_off(room.get("spam_on"))
+            if room.get("spam_on"):
+                spam_line += (f" (هر {int(self._spam_interval(room))}"
+                              f" ثانیه)")
+            reply = (
+                f"📊 وضعیت ربات @{BOT_USERNAME}\n"
+                f"🏠 روم: {room_name}\n"
+                f"👑 صاحب ربات: @{OWNER_USERNAME}\n"
+                f"🤖 هوش مصنوعی: {on_off(room.get('ai_on'))}\n"
+                f"📍 تلپورت p/g: "
+                f"{on_off(room.get('teleport_on', True))}\n"
+                f"📣 اسپم: {spam_line}\n"
+                f"🕺 دنس: {dance_name}\n"
+                f"📍 نقطه‌های تنظیم‌شده: "
+                f"{'، '.join(points_set) if points_set else 'هیچ‌کدام'}\n"
+                f"🔒 پلیرهای قفل‌شده: "
+                f"{'، '.join('@' + n for n in locked_names) if locked_names else 'هیچ‌کس'}\n"
+                f"🛡️ ادمین‌های ربات: "
+                f"{'، '.join('@' + a for a in admins) if admins else 'هیچ‌کس'}")
+            ok = await self._call("status", self.api.chat(reply))
+            print(f"[status] for {user.username} ok={ok}", flush=True)
             return
         # Feature 12: p/g teleport points.
         pg_text = text.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹",
@@ -988,9 +1089,11 @@ class PastiLBot(Bot):
             known = (
                 q_text in ("ربات بیا", "دنس بعدی", "تاس", "جوک",
                            "لیست ادمین", "شبیه", "stop", "استاپ",
+                           "وضعیت", "help",
                            "هوش مصنوعی روشن", "هوش مصنوعی خاموش")
                 or q_text.startswith(("شبیه ", "بیارش ", "ببرم ",
-                                      "ادمین ", "حذف ادمین "))
+                                      "ادمین ", "حذف ادمین ",
+                                      "قفل ", "حذف قفل "))
                 or cmd in ("setspam", "spam", "stopspam"))
             if question and not known:
                 if not self._room().get("ai_on"):
@@ -1021,6 +1124,99 @@ class PastiLBot(Bot):
                 print(f"[ai] answer for {user.username} ok={ok}: "
                       f"{ans!r}", flush=True)
                 return
+        # Feature 13: lock/unlock a player (privileged roles).
+        # "قفل @username" locks them where they stand; every move
+        # away teleports them back (see _enforce_lock).
+        # "حذف قفل @username" frees them.
+        lock_text = text.replace("‌", " ")
+        if lock_text.startswith(("قفل ", "حذف قفل ")):
+            unlock = lock_text.startswith("حذف قفل ")
+            verb = "حذف قفل" if unlock else "قفل"
+            if not await self._is_privileged(user):
+                print(f"[lock] '{verb}' denied for {user.username}",
+                      flush=True)
+                return
+            target_name = lock_text[len(verb):].strip() \
+                .lstrip("@").strip()
+            if not target_name:
+                return
+            locked = self._locked()
+            if unlock:
+                hit = next((uid for uid, info in locked.items()
+                            if isinstance(info, dict) and
+                            str(info.get("username", "")).lower()
+                            == target_name.lower()), None)
+                if hit is None:
+                    await self._call("lock", self.api.chat(
+                        f"@{target_name} قفل نیست 😕"))
+                    print(f"[lock] unlock @{target_name} by "
+                          f"{user.username}: not locked", flush=True)
+                    return
+                label = locked[hit].get("username", target_name)
+                del locked[hit]
+                self._lock_last.pop(hit, None)
+                self._save()
+                print(f"[lock] @{label} unlocked by {user.username}",
+                      flush=True)
+                await self._call("lock", self.api.chat(
+                    f"@{label} آزاد شد 🔓"))
+                return
+            # Lock: fresh server position of the target.
+            target_entry = None
+            try:
+                fresh = await asyncio.wait_for(
+                    self.api.list_room_users(), timeout=15)
+                for entry in fresh:
+                    self._seen[entry.user.id] = (time.time(),
+                                                  entry.location)
+                    if entry.user.username.lower() == \
+                            target_name.lower():
+                        target_entry = entry
+            except Exception as e:
+                print(f"[lock] roster failed: {e!r}", flush=True)
+            if target_entry is None:
+                found = self.room.find(target_name)
+                if found is not None:
+                    target_entry = found
+            if target_entry is None:
+                print(f"[lock] @{target_name} not in room", flush=True)
+                await self._call("lock", self.api.chat(
+                    f"@{target_name} تو روم نیست، نشد 😕"))
+                return
+            label = target_entry.user.username
+            if self._is_self(target_entry.user):
+                await self._call("lock", self.api.chat(
+                    "خودمو نمی‌تونم قفل کنم 😕"))
+                return
+            if self._is_room_owner(target_entry.user):
+                # Server refuses teleporting the room owner, so a
+                # lock on them could never hold; say so clearly.
+                print(f"[lock] room owner @{label} cannot be locked",
+                      flush=True)
+                await self._call("lock", self.api.chat(
+                    "مالک روم رو نمی‌تونم قفل کنم 😕 سرور اجازه نمی‌ده"))
+                return
+            pos = target_entry.location \
+                if isinstance(target_entry.location, Position) else None
+            if pos is None:
+                pos = self._floor_seen.get(target_entry.user.id)
+            if pos is None:
+                await self._call("lock", self.api.chat(
+                    f"نشد @{label} رو قفل کنم 😕"))
+                return
+            already = target_entry.user.id in locked
+            locked[target_entry.user.id] = {
+                "username": label, "x": pos.x, "y": pos.y, "z": pos.z,
+                "facing": pos.facing}
+            self._lock_last.pop(target_entry.user.id, None)
+            self._save()
+            print(f"[lock] @{label} locked by {user.username} at "
+                  f"x={pos.x} y={pos.y} z={pos.z} already={already}",
+                  flush=True)
+            await self._call("lock", self.api.chat(
+                f"@{label} قفل شد 🔒" if not already
+                else f"@{label} از قبل قفله 🔒"))
+            return
         # Feature 9: bot admins. Only the bot owner adds/removes;
         # everyone can see the list. Commands exactly as Alireza
         # named them: "ادمین @username", "حذف ادمین @username",
