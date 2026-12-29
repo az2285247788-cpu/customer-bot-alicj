@@ -21,6 +21,7 @@ BOT_USERNAME = os.environ.get("BOT_USERNAME", "PastiLBot")
 STATE_FILE = os.environ.get("STATE_FILE", "state.json")
 ROOM_ID = os.environ.get("SUKARISEBOT_ROOM_ID", "")
 FACINGS = {"FrontRight", "FrontLeft", "BackRight", "BackLeft"}
+RESTORE_DELAYS = (3, 5, 4)  # first wait, retry wait, walk settle wait
 
 
 def _valid_spot(spot) -> Position | None:
@@ -48,12 +49,14 @@ class PastiLBot(Bot):
         self._state = self._load_state()
         self._priv_cache: dict[str, tuple[float, bool]] = {}
         self._restore_task: asyncio.Task | None = None
-        self._restore_done = False  # restore once per process, never loop
+        self._restore_done = False  # True only once arrival is verified
         self._seen: dict[str, tuple[float, Location]] = {}
         self._move_lock = asyncio.Lock()
 
     # ---- place memory: one permanent spot per room ----
     def _load_state(self) -> dict:
+        print(f"[place] state file {os.path.abspath(STATE_FILE)} "
+              f"exists={os.path.exists(STATE_FILE)}", flush=True)
         try:
             with open(STATE_FILE, encoding="utf-8") as fh:
                 data = json.load(fh)
@@ -143,16 +146,56 @@ class PastiLBot(Bot):
         print("[place] walk failed on all targets", flush=True)
         return False
 
-    async def _restore(self, dest: Position) -> None:
-        # Give the session a moment to settle, then return to the spot.
-        # Any failure is logged only; it must never drop the connection.
+    async def _own_position(self) -> Position | None:
         try:
-            await asyncio.sleep(3)
-            if not await self._go_to_spot(dest):
-                print("[place] restore failed, clearing saved spot",
-                      flush=True)
-                self._room().pop("com_spot", None)
-                self._save()
+            fresh = await asyncio.wait_for(
+                self.api.list_room_users(), timeout=15)
+            for entry in fresh:
+                if entry.user.id == self._bot_id or \
+                        entry.user.username.lower() == BOT_USERNAME.lower():
+                    if isinstance(entry.location, Position):
+                        return entry.location
+        except Exception as e:
+            print(f"[place] own position failed: {e!r}", flush=True)
+        return None
+
+    @staticmethod
+    def _dist(a: Position, b: Position) -> float:
+        return math.hypot(a.x - b.x, a.z - b.z)
+
+    async def _restore(self, dest: Position) -> None:
+        # Return to the saved spot after (re)start. Walk ack alone is
+        # not arrival (path can be blocked), so verify own position
+        # and retry a few times with pauses. NEVER clear the saved
+        # spot on failure: memory must survive restarts.
+        try:
+            for attempt in range(1, 6):
+                await asyncio.sleep(RESTORE_DELAYS[0] if attempt == 1 else RESTORE_DELAYS[1])
+                own = await self._own_position()
+                if own is not None:
+                    d = self._dist(own, dest)
+                    print(f"[place] restore attempt {attempt}: own "
+                          f"x={own.x} z={own.z} dest x={dest.x} "
+                          f"z={dest.z} dist={d:.2f}", flush=True)
+                    if d <= 2.0:
+                        print("[place] restore arrived", flush=True)
+                        self._restore_done = True
+                        return
+                else:
+                    print(f"[place] restore attempt {attempt}: own "
+                          f"position unknown, walking anyway",
+                          flush=True)
+                await self._go_to_spot(dest)
+                await asyncio.sleep(RESTORE_DELAYS[2])
+                own = await self._own_position()
+                if own is not None and self._dist(own, dest) <= 2.0:
+                    print("[place] restore arrived", flush=True)
+                    self._restore_done = True
+                    return
+                print(f"[place] restore attempt {attempt} not arrived "
+                      f"yet", flush=True)
+            print("[place] restore gave up this run, spot kept",
+                  flush=True)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -163,11 +206,12 @@ class PastiLBot(Bot):
         print(f"[bot] online in {session.room_info.room_name} "
               f"subs={sorted(self._subscriptions())}", flush=True)
         if self._restore_done:
-            print("[place] restore already tried this run, skipping",
+            print("[place] restore already arrived, skipping",
                   flush=True)
             return
-        self._restore_done = True
         spot = self._room().get("com_spot")
+        print(f"[place] restore check room={self._room_key()} "
+              f"spot={spot!r}", flush=True)
         if not spot:
             return
         dest = _valid_spot(spot)
