@@ -37,6 +37,15 @@ Feature 10: AI chat like the Highrise bots. "هوش مصنوعی روشن" /
 it per room, saved in state; while on, anyone can ask with a
 leading "!" (e.g. "!سلام خوبی؟") and gets a short Persian reply
 from the same free keyless provider race as the Highrise bot.
+Feature 11: help. Anyone writing "help" (any case) in room chat
+gets a short chunked guide to the features.
+Feature 12: p/g points. "p1".."p9" teleport any player to that
+saved point; "g1".."g9" are for bot owner / room owner / room
+admins / bot admins only. "setp1".."setp9" / "setg1".."setg9"
+(privileged only) save the caller's current spot. "خاموش تلپورت"
+disables p/g teleport, "روشن تلپورت" enables it (privileged
+only). Points and on/off are saved per room. The server refuses
+teleporting the room owner; the bot says so clearly.
 No other features. Token and room come ONLY from env. Never put a
 token here.
 """
@@ -120,6 +129,11 @@ DM_FEATURES_TEXT = (
     "🤖 هوش مصنوعی — با «هوش مصنوعی روشن» فعال می‌شه و با "
     "«هوش مصنوعی خاموش» غیرفعال؛ وقتی روشنه با ! اول پیام "
     "ازش بپرس، مثل !سلام خوبی؟\n"
+    "❓ راهنما — توی روم بنویس help تا راهنمای قابلیت‌ها رو بگم\n"
+    "📍 نقطه‌های تلپورت — با p1 تا p9 برو به اون نقطه (برای همه)؛ "
+    "g1 تا g9 مخصوص مالک‌ها و ادمین‌هاست؛ با setp1 و setg1 نقطه "
+    "تنظیم می‌شه؛ «خاموش تلپورت» و «روشن تلپورت» تلپورت رو "
+    "خاموش و روشن می‌کنه\n"
     "\n"
     "میتونی منو رنت کنی ازش 😍"
 )
@@ -135,6 +149,32 @@ DM_OWNER_TEXT = (
     "\n"
     "میتونی منو رنت کنی ازش 😍"
 )
+
+
+# Feature 11: in-room help, short chunks (room chat length limits).
+HELP_CHUNKS = [
+    "📖 راهنمای ربات:\n"
+    "🎲 تاس — تاس می‌ندازم\n"
+    "😂 جوک — جوک می‌گم\n"
+    "🤖 !سؤالت — وقتی هوش مصنوعی روشنه ازش بپرس\n"
+    "📍 p1 تا p9 — تلپورت به اون نقطه (برای همه)",
+    "🛡️ لیست ادمین — لیست ادمین‌های ربات\n"
+    "💌 پیوی ربات — منوی قیمت رنت و قابلیت‌ها",
+    "— مالک‌ها و ادمین‌ها —\n"
+    "🧠 ربات بیا — میام پیشت و جام رو ذخیره می‌کنم\n"
+    "🕺 دنس بعدی — دنسم عوض می‌شه (stop = توقف)\n"
+    "👕 شبیه @username — اسکینم کپی اون پلیر می‌شه",
+    "🚶 بیارش @username — اون پلیر رو میارم پیشت\n"
+    "🚶 ببرم @username — تو رو می‌برم پیش اون پلیر\n"
+    "📣 setspam متن / spam 15 / stopspam — اسپم",
+    "📍 g1 تا g9 — تلپورت مخصوص مالک‌ها و ادمین‌ها\n"
+    "📍 setp1 و setg1 — تنظیم نقطه p1 و g1 (تا ۹)\n"
+    "📍 خاموش تلپورت / روشن تلپورت — خاموش و روشن کردن تلپورت p/g",
+    "— فقط مالک ربات —\n"
+    "🛡️ ادمین @username / حذف ادمین @username\n"
+    "— فقط مالک ربات و مالک روم —\n"
+    "🤖 هوش مصنوعی روشن / هوش مصنوعی خاموش",
+]
 
 
 def _dm_key(text: str) -> str:
@@ -828,6 +868,118 @@ class PastiLBot(Bot):
             ok = await self._call("ai", self.api.chat(reply))
             print(f"[ai] {'on' if on else 'off'} by {user.username} "
                   f"ok={ok}", flush=True)
+            return
+        # Feature 11: help for everyone, any case.
+        if text.lower() == "help":
+            for chunk in HELP_CHUNKS:
+                ok = await self._call("help", self.api.chat(chunk))
+                print(f"[help] chunk for {user.username} ok={ok}",
+                      flush=True)
+                await asyncio.sleep(0.4)
+            return
+        # Feature 12: p/g teleport points.
+        pg_text = text.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹",
+                                               "0123456789"))
+        pg_lower = pg_text.lower()
+        toggle_text = pg_text.replace("‌", " ")
+        set_match = re.fullmatch(r"set([pg])([1-9])", pg_lower)
+        go_match = re.fullmatch(r"([pg])([1-9])", pg_lower)
+        if toggle_text in ("خاموش تلپورت", "روشن تلپورت") \
+                or set_match or go_match:
+            room = self._room()
+            if toggle_text in ("خاموش تلپورت", "روشن تلپورت"):
+                if not await self._is_privileged(user):
+                    print(f"[points] toggle denied for "
+                          f"{user.username}", flush=True)
+                    return
+                on = toggle_text.startswith("روشن")
+                room["teleport_on"] = on
+                self._save()
+                reply = ("تلپورت روشن شد 📍" if on
+                         else "تلپورت خاموش شد 📍")
+                ok = await self._call("points", self.api.chat(reply))
+                print(f"[points] teleport {'on' if on else 'off'} "
+                      f"by {user.username} ok={ok}", flush=True)
+                return
+            if set_match:
+                kind, num = set_match.group(1), set_match.group(2)
+                name = f"{kind}{num}"
+                if not await self._is_privileged(user):
+                    print(f"[points] set{name} denied for "
+                          f"{user.username}", flush=True)
+                    return
+                pos = None
+                try:
+                    fresh = await asyncio.wait_for(
+                        self.api.list_room_users(), timeout=15)
+                    for entry in fresh:
+                        self._seen[entry.user.id] = (time.time(),
+                                                      entry.location)
+                        if entry.user.id == user.id and \
+                                isinstance(entry.location, Position):
+                            pos = entry.location
+                except Exception as e:
+                    print(f"[points] roster failed: {e!r}", flush=True)
+                if pos is None:
+                    seen = self._seen.get(user.id)
+                    if seen and isinstance(seen[1], Position):
+                        pos = seen[1]
+                if pos is None:
+                    pos = self._floor_seen.get(user.id)
+                if pos is None:
+                    await self._call("points", self.api.chat(
+                        f"نشد نقطه {name} رو تنظیم کنم 😕"))
+                    return
+                points = room.setdefault("points", {})
+                if not isinstance(points, dict):
+                    points = room["points"] = {}
+                points[name] = {"x": pos.x, "y": pos.y, "z": pos.z,
+                                "facing": pos.facing}
+                self._save()
+                print(f"[points] {name} set by {user.username} at "
+                      f"x={pos.x} y={pos.y} z={pos.z}", flush=True)
+                await self._call("points", self.api.chat(
+                    f"نقطه {name} تنظیم شد 📍"))
+                return
+            # go_match: p for everyone, g privileged only.
+            kind, num = go_match.group(1), go_match.group(2)
+            name = f"{kind}{num}"
+            if kind == "g" and not await self._is_privileged(user):
+                print(f"[points] {name} denied for {user.username}",
+                      flush=True)
+                return
+            if not room.get("teleport_on", True):
+                await self._call("points", self.api.chat(
+                    "تلپورت خاموشه 😕"))
+                print(f"[points] {name} while off by "
+                      f"{user.username}", flush=True)
+                return
+            points = room.get("points") or {}
+            dest = _valid_spot(points.get(name)) \
+                if isinstance(points, dict) else None
+            if dest is None:
+                await self._call("points", self.api.chat(
+                    f"نقطه {name} تنظیم نشده 😕"))
+                print(f"[points] {name} not set, asked by "
+                      f"{user.username}", flush=True)
+                return
+            try:
+                await asyncio.wait_for(
+                    self.api.teleport_user(user.id, dest), timeout=15)
+            except Exception as e:
+                print(f"[points] {name} teleport of "
+                      f"{user.username} refused: {e!r}", flush=True)
+                if "moderator rights" in str(e).lower():
+                    reply = ("مالک روم رو نمی‌تونم تلپورت کنم 😕 "
+                             "سرور اجازه نمی‌ده")
+                else:
+                    reply = f"نشد ببرمت به نقطه {name} 😕"
+                await self._call("points", self.api.chat(reply))
+                return
+            print(f"[points] {user.username} teleported to {name} "
+                  f"x={dest.x} z={dest.z}", flush=True)
+            await self._call("points", self.api.chat(
+                f"@{user.username} رفت به نقطه {name} 📍"))
             return
         raw_msg = (message or "").strip()
         if raw_msg.startswith("!") and len(raw_msg) > 1:
