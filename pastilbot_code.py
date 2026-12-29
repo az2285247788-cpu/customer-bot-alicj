@@ -11,6 +11,10 @@ Feature 3: DM menu. In private messages ONLY, any text gets
 Alireza's exact menu; "1"/"۱"/"قابلیت های ربات" lists features,
 "2"/"۲"/"قیمت رنت" gives rent prices, "3"/"۳"/"صاحب ربات کیه"
 names the owner. Numbers in room chat do nothing.
+Feature 4: spam. "setspam <text>" sets the room spam text,
+"spam [seconds]" starts it, "stopspam" stops it (bot owner / room
+owner / room admins / bot admins). Text, on/off and interval are
+saved per room and resume after restart. Minimum interval 5s.
 No other features. Token and room come ONLY from env. Never put a
 token here.
 """
@@ -32,6 +36,9 @@ FACINGS = {"FrontRight", "FrontLeft", "BackRight", "BackLeft"}
 RESTORE_DELAYS = (3, 5, 4)  # first wait, retry wait, walk settle wait
 ARRIVE_TOL = 0.4  # strict: dist 1.66 once falsely counted as arrived
 MOVE_SETTLE = 2.0
+SPAM_MIN_INTERVAL = 5  # seconds; faster spam risks a ban
+SPAM_MAX_INTERVAL = 3600
+SPAM_DEFAULT_INTERVAL = 15
 
 # Alireza's chosen self-dance cycle, in his exact order.
 SELF_DANCES = [
@@ -64,6 +71,8 @@ DM_FEATURES_TEXT = (
     "روم ذخیره می‌کنم\n"
     "🕺 دنس بعدی — ۷ تا دنس دارم و با «دنس بعدی» عوض می‌شن\n"
     "💌 منوی پیوی — همین منویی که الان داری می‌بینی\n"
+    "📣 اسپم — با setspam متن رو عوض کن، با spam 15 شروع کن، "
+    "با stopspam متوقفش کن\n"
     "\n"
     "میتونی منو رنت کنی ازش 😍"
 )
@@ -140,6 +149,7 @@ class PastiLBot(Bot):
         self._move_lock = asyncio.Lock()
         self._dance_task: asyncio.Task | None = None
         self._dm_handled: dict[str, str] = {}  # conversation -> msg id
+        self._spam_task: asyncio.Task | None = None
 
     # ---- place memory: one permanent spot per room ----
     def _load_state(self) -> dict:
@@ -241,6 +251,45 @@ class PastiLBot(Bot):
                 await asyncio.sleep(max(duration, 2.0) if ok else 5)
         except asyncio.CancelledError:
             raise
+
+    # ---- feature 4: spam ----
+    def _spam_interval(self, room: dict) -> float:
+        try:
+            value = float(room.get("spam_interval",
+                                   SPAM_DEFAULT_INTERVAL))
+        except Exception:
+            value = SPAM_DEFAULT_INTERVAL
+        return min(max(value, SPAM_MIN_INTERVAL), SPAM_MAX_INTERVAL)
+
+    def _start_spam(self) -> None:
+        self._stop_spam_task()
+        room = self._room()
+        if not room.get("spam_on") or not room.get("spam_text"):
+            return
+        self._spam_task = asyncio.create_task(self._spam_loop())
+
+    def _stop_spam_task(self) -> None:
+        if self._spam_task and not self._spam_task.done():
+            self._spam_task.cancel()
+        self._spam_task = None
+
+    async def _spam_loop(self) -> None:
+        try:
+            while True:
+                room = self._room()
+                text = room.get("spam_text") or ""
+                if not room.get("spam_on") or not text:
+                    return
+                ok = await self._call("spam", self.api.chat(text))
+                print(f"[spam] sent ok={ok}: {text!r}", flush=True)
+                await asyncio.sleep(self._spam_interval(room))
+        except asyncio.CancelledError:
+            raise
+
+    def _resume_room_features(self) -> None:
+        if self._room().get("self_dance_on", True):
+            self._start_dance()
+        self._start_spam()
 
     async def _call(self, label: str, coro) -> bool:
         try:
@@ -386,22 +435,19 @@ class PastiLBot(Bot):
         print(f"[place] restore check room={self._room_key()} "
               f"spot={spot!r}", flush=True)
         if not spot:
-            if self._room().get("self_dance_on", True):
-                self._start_dance()
+            self._resume_room_features()
             return
         dest = _valid_spot(spot)
         if dest is None:
             print("[place] saved spot invalid, clearing it", flush=True)
             self._room().pop("com_spot", None)
             self._save()
-            if self._room().get("self_dance_on", True):
-                self._start_dance()
+            self._resume_room_features()
             return
         if self._restore_task and not self._restore_task.done():
             self._restore_task.cancel()
         self._restore_task = asyncio.create_task(self._restore(dest, gen))
-        if self._room().get("self_dance_on", True):
-            self._start_dance()
+        self._resume_room_features()
 
     # Roster tracking: without these handlers the SDK never sends
     # join/leave/move events and caller positions go stale.
@@ -463,6 +509,60 @@ class PastiLBot(Bot):
     async def on_chat(self, user: User, message: str) -> None:
         print(f"[chat] {user.username}: {message!r}", flush=True)
         text = " ".join((message or "").strip().lstrip("!").split())
+        # Feature 4: spam commands (privileged roles, like "ربات بیا").
+        raw = (message or "").strip()
+        if raw.startswith("!"):
+            raw = raw[1:].lstrip()
+        parts = raw.split(None, 1)
+        cmd = parts[0].lower() if parts else ""
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        if cmd in ("setspam", "spam", "stopspam"):
+            if not await self._is_privileged(user):
+                print(f"[spam] {cmd} denied for {user.username}",
+                      flush=True)
+                return
+            room = self._room()
+            if cmd == "setspam":
+                if not arg:
+                    print("[spam] setspam without text ignored",
+                          flush=True)
+                    return
+                room["spam_text"] = arg
+                self._save()
+                print(f"[spam] text set by {user.username}: {arg!r}",
+                      flush=True)
+                return
+            if cmd == "stopspam":
+                room["spam_on"] = False
+                self._save()
+                self._stop_spam_task()
+                print(f"[spam] stopped by {user.username}", flush=True)
+                return
+            # cmd == "spam": optional interval in seconds (Latin or
+            # Persian digits); no number keeps previous/default.
+            if arg:
+                digits = arg.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹",
+                                                     "0123456789"))
+                try:
+                    room["spam_interval"] = min(
+                        max(float(digits), SPAM_MIN_INTERVAL),
+                        SPAM_MAX_INTERVAL)
+                except ValueError:
+                    print(f"[spam] bad interval {arg!r} ignored",
+                          flush=True)
+                    return
+            if not room.get("spam_text"):
+                print("[spam] no spam text set yet, not starting",
+                      flush=True)
+                return
+            room["spam_on"] = True
+            room["spam_interval"] = self._spam_interval(room)
+            self._save()
+            print(f"[spam] started by {user.username} every "
+                  f"{room['spam_interval']}s: {room['spam_text']!r}",
+                  flush=True)
+            self._start_spam()
+            return
         if text == "دنس بعدی":
             if not self._is_owner(user):
                 print(f"[dance] 'دنس بعدی' denied for {user.username}",
