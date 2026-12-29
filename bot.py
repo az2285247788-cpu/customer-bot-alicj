@@ -1178,7 +1178,7 @@ class Bot(BaseBot):
                      if (v.get("room_name") or "")==self.room_name
                      or (not v.get("room_name") and len(all_spots)==1)]
             spots={(v["x"],v["y"],v["z"]) for v in matches}
-            if len(spots)==1:
+            if matches:  # newest same-name spot wins; refusing left bot at spawn
                 adopted=dict(max(matches,key=lambda v:_safe_float(v.get("ts"))))
                 print("[restore] adopted com spot by room name",self.room_name,adopted)
                 self._com_spots()[self._room_key()]=dict(adopted)
@@ -1203,7 +1203,7 @@ class Bot(BaseBot):
         while True:
             await asyncio.sleep(10)
             try:
-                _backoff=min(600,60*(2**getattr(self,"_restore_fail_count",0)))
+                _backoff=min(180,30*(2**getattr(self,"_restore_fail_count",0)))
                 if (self._restore_failed and not self._com_since_start
                         and time.time()-getattr(self,"_restore_retry_at",0)>=_backoff):
                     self._restore_retry_at=time.time()
@@ -1228,37 +1228,111 @@ class Bot(BaseBot):
         self._walk_task=asyncio.create_task(self._walk_home(dest,preheld=True,gen=self._walk_gen))
         return self._walk_task
     async def _walk_home(self,dest,preheld=False,gen=None):
+        # Restore MUST end standing on the saved spot. Verified by
+        # observed position whenever observable. Live diag: when the
+        # bot is alone, get_room_users returns [] (bot excluded) and
+        # no SDK own-position API exists, so position can be
+        # unobservable; then an accepted teleport-self-exact (no
+        # Error) is the success criterion and retrying stops, so the
+        # bot is not moved off the spot. Last action is always
+        # teleport self exact.
         if not preheld:
             self._walk_gen+=1; gen=self._walk_gen; self._dance_hold=1; self._restoring=True
         if gen is None: gen=self._walk_gen
+        facing=getattr(dest,"facing","FrontRight")
+        if facing not in ("FrontRight","FrontLeft","BackRight","BackLeft"): facing="FrontRight"
+        dest=Position(dest.x,dest.y,dest.z,facing)
+        state={"observable":False,"teleport_exact_accepted":False}
+        def _xyz(pos):
+            try: return (float(pos.x),float(pos.y),float(pos.z))
+            except Exception:
+                try: return (float(pos["x"]),float(pos["y"]),float(pos["z"]))
+                except Exception: return None
+        def _at(pos):
+            c=_xyz(pos)
+            return c is not None and abs(c[1]-dest.y)<=0.51 and ((c[0]-dest.x)**2+(c[2]-dest.z)**2)**0.5<=0.85
+        async def _own_pos():
+            users=await self._room_users()
+            uname=(getattr(self,"bot_username","") or "").strip().lower()
+            by_id=by_name=None
+            for u,p in users:
+                if _xyz(p) is None: continue
+                if self.bot_id and str(getattr(u,"id",""))==str(self.bot_id): by_id=p
+                if uname and str(getattr(u,"username","") or "").strip().lower()==uname: by_name=p
+            found=by_id if by_id is not None else by_name
+            if found is None:
+                for k,p in list(self.positions.items()):
+                    if _xyz(p) is not None and str(k)==str(self.bot_id): found=p; break
+            if found is None:
+                vals=[p for p in self.positions.values() if _xyz(p) is not None]
+                if len(vals)==1: found=vals[0]
+            if found is not None: state["observable"]=True
+            return found
+        async def _observe(seconds):
+            deadline=time.time()+seconds; last=None; still=time.time(); none_since=None
+            while time.time()<deadline:
+                if gen!=self._walk_gen: return False
+                pos=await _own_pos()
+                if _at(pos): return True
+                c=_xyz(pos)
+                if c is not None:
+                    none_since=None
+                    if last is None or ((c[0]-last[0])**2+(c[2]-last[2])**2)**0.5>0.05:
+                        last=c; still=time.time()
+                    elif time.time()-still>=3: return False
+                else:
+                    if none_since is None: none_since=time.time()
+                    elif time.time()-none_since>=4: return False
+                await asyncio.sleep(0.7)
+            return _at(await _own_pos())
+        async def _act(kind,target,label):
+            if gen!=self._walk_gen: return False
+            pos=await _own_pos()
+            print(f"[restore] {label} from={pos} dest={dest}",flush=True)
+            try:
+                if kind=="teleport":
+                    res=await asyncio.wait_for(self.highrise.teleport(self.bot_id,target),timeout=8)
+                else:
+                    res=await asyncio.wait_for(self.highrise.walk_to(target),timeout=8)
+                if res is not None and type(res).__name__=="Error":
+                    print(f"[restore] {label} refused: {getattr(res,'message',res)}",flush=True); return False
+            except Exception as e:
+                print(f"[restore] {label} failed: {e!r}",flush=True); return False
+            if kind=="teleport" and target.x==dest.x and target.y==dest.y and target.z==dest.z: state["teleport_exact_accepted"]=True
+            return await _observe(6 if kind=="teleport" else 20)
         try:
             if not self.bot_id: self.bot_id=str(getattr(self.highrise,"my_id","") or "")
-            offsets=[(0,0),(0.8,0),(-0.8,0),(0,0.8),(0,-0.8)]
-            for attempt in range(10):
-                if gen!=self._walk_gen: return False  # superseded by newer walk
-                ox,oz=offsets[min(attempt//3,len(offsets)-1)] if attempt>=3 else (0,0)
-                target=Position(dest.x+ox,dest.y,dest.z+oz,getattr(dest,"facing","FrontRight"))
-                try: await self.highrise.walk_to(target)
-                except Exception as e: print("[restore] walk_to failed",e)
-                last=None; still_since=time.time(); deadline=time.time()+20
-                while time.time()<deadline:
-                    await asyncio.sleep(1)
-                    pos=None
-                    for u,p in await self._room_users():
-                        if self.bot_id and u.id==self.bot_id: pos=p
-                    if isinstance(pos,Position):
-                        if abs(pos.y-dest.y)<=0.51 and ((pos.x-dest.x)**2+(pos.z-dest.z)**2)**0.5<=0.85:
-                            self._restore_failed=False; self._restore_fail_count=0
-                            self._room()["last_pos"]={"x":dest.x,"y":dest.y,"z":dest.z,"facing":getattr(dest,"facing","FrontRight"),"ts":time.time()}
-                            self._save(); print("[restore] back at saved spot")
-                            return True
-                        if last is None or ((pos.x-last.x)**2+(pos.z-last.z)**2)**0.5>0.05:
-                            last=pos; still_since=time.time()
-                        elif time.time()-still_since>=3:
-                            break  # walk interrupted/stuck: re-send now, not after 30s
-                    elif time.time()-still_since>=3:
-                        break
-            print("[restore] could not reach saved spot, keeping it in memory")
+            if _at(await _own_pos()):
+                ok=True
+            else:
+                ok=False
+                offsets=[(0.8,0),(-0.8,0),(0,0.8),(0,-0.8),(0.8,0.8),(-0.8,-0.8)]
+                plan=[("walk",dest,"walk exact"),("walk",dest,"walk exact retry"),
+                      ("teleport",dest,"teleport self exact")]
+                plan+=[("walk",Position(dest.x+ox,dest.y,dest.z+oz,facing),f"walk offset {ox},{oz}") for ox,oz in offsets]
+                plan+=[("teleport",Position(dest.x+ox,dest.y,dest.z+oz,facing),f"teleport offset {ox},{oz}") for ox,oz in offsets[:4]]
+                plan.append(("teleport",dest,"teleport self exact final"))
+                for kind,target,label in plan:
+                    if gen!=self._walk_gen: return False
+                    if await _act(kind,target,label): ok=True; break
+                    if label=="walk exact retry":
+                        c=_xyz(await _own_pos())
+                        if c is not None:
+                            mid=Position((c[0]+dest.x)/2,dest.y,(c[2]+dest.z)/2,facing)
+                            await _act("walk",mid,"walk midpoint")
+                            if await _act("walk",dest,"walk exact after midpoint"): ok=True; break
+            if ok:
+                self._restore_failed=False; self._restore_fail_count=0
+                self._room()["last_pos"]={"x":dest.x,"y":dest.y,"z":dest.z,"facing":facing,"ts":time.time()}
+                self._save(); print("[restore] back at saved spot",flush=True)
+                return True
+            if state["teleport_exact_accepted"] and not state["observable"]:
+                self._restore_failed=False; self._restore_fail_count=0
+                self._room()["last_pos"]={"x":dest.x,"y":dest.y,"z":dest.z,"facing":facing,"ts":time.time()}
+                self._save()
+                print("[restore] back at saved spot (teleport accepted; own position not observable, room_users empty)",flush=True)
+                return True
+            print("[restore] could not reach saved spot, keeping it in memory",flush=True)
             self._restore_failed=True
             return False
         except asyncio.CancelledError:
