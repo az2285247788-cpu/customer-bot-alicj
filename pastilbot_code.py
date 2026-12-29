@@ -27,6 +27,7 @@ import asyncio
 import json
 import math
 import os
+import re
 import time
 
 from sukarisebot import Bot, Location, Position, User
@@ -483,11 +484,15 @@ class PastiLBot(Bot):
         room_name = ""
         if self.session is not None:
             room_name = (self.session.room_info.room_name or "").strip()
+        # Room names can carry color codes like <#FFFF30>; strip
+        # them (and tidy spaces) so the welcome stays clean.
+        room_name = re.sub(r"<#[0-9A-Fa-f]{3,8}>", "", room_name)
+        room_name = " ".join(room_name.split())
         if room_name:
-            text = (f"سلام @{user.username} به روم ( {room_name} ) "
-                    f"خوش آمدی❤️ امیدوارم اوقات خوبی را سپری کنی ✨️")
+            text = (f"سلام @{user.username} به روم {room_name} "
+                    f"خوش آمدی ❤️ امیدوارم اوقات خوبی را سپری کنی ✨️")
         else:
-            text = (f"سلام @{user.username} خوش آمدی❤️ "
+            text = (f"سلام @{user.username} خوش آمدی ❤️ "
                     f"امیدوارم اوقات خوبی را سپری کنی ✨️")
         ok = await self._call("welcome", self.api.chat(text))
         print(f"[welcome] {user.username} ok={ok}", flush=True)
