@@ -15,6 +15,9 @@ Feature 4: spam. "setspam <text>" sets the room spam text,
 "spam [seconds]" starts it, "stopspam" stops it (bot owner / room
 owner / room admins / bot admins). Text, on/off and interval are
 saved per room and resume after restart. Minimum interval 5s.
+Feature 5: welcome/goodbye. On join the bot greets the player in
+room chat with the room name; on leave it says goodbye. Never to
+itself, never duplicated.
 No other features. Token and room come ONLY from env. Never put a
 token here.
 """
@@ -73,6 +76,8 @@ DM_FEATURES_TEXT = (
     "💌 منوی پیوی — همین منویی که الان داری می‌بینی\n"
     "📣 اسپم — با setspam متن رو عوض کن، با spam 15 شروع کن، "
     "با stopspam متوقفش کن\n"
+    "👋 خوش‌آمدگویی و خداحافظی — وقتی وارد روم می‌شی بهت خوش‌آمد "
+    "می‌گم و وقتی می‌ری خداحافظی می‌کنم\n"
     "\n"
     "میتونی منو رنت کنی ازش 😍"
 )
@@ -150,6 +155,8 @@ class PastiLBot(Bot):
         self._dance_task: asyncio.Task | None = None
         self._dm_handled: dict[str, str] = {}  # conversation -> msg id
         self._spam_task: asyncio.Task | None = None
+        self._greeted: dict[str, float] = {}  # user id -> welcome time
+        self._farewelled: dict[str, float] = {}  # user id -> bye time
 
     # ---- place memory: one permanent spot per room ----
     def _load_state(self) -> dict:
@@ -427,6 +434,14 @@ class PastiLBot(Bot):
     async def on_start(self, session) -> None:
         print(f"[bot] online in {session.room_info.room_name} "
               f"subs={sorted(self._subscriptions())}", flush=True)
+        # Seed roster silently: players already here get no welcome,
+        # but do get a goodbye when they leave.
+        try:
+            for entry in await asyncio.wait_for(
+                    self.api.list_room_users(), timeout=15):
+                self._seen[entry.user.id] = (time.time(), entry.location)
+        except Exception as e:
+            print(f"[welcome] roster seed failed: {e!r}", flush=True)
         # Every entry into the room re-checks the saved spot, even
         # after a reconnect that followed a verified restore.
         self._restore_gen += 1
@@ -451,11 +466,47 @@ class PastiLBot(Bot):
 
     # Roster tracking: without these handlers the SDK never sends
     # join/leave/move events and caller positions go stale.
+    # Feature 5: welcome on join, goodbye on leave — never to the
+    # bot itself and never duplicated for a repeated event.
+    def _is_self(self, user: User) -> bool:
+        return (bool(self._bot_id) and user.id == self._bot_id) or \
+            user.username.lower() == BOT_USERNAME.lower()
+
     async def on_user_join(self, user: User, position: Location) -> None:
+        already_here = user.id in self._seen
         self._seen[user.id] = (time.time(), position)
+        if self._is_self(user) or already_here:
+            return
+        if time.time() - self._greeted.get(user.id, 0) < 30:
+            return
+        self._greeted[user.id] = time.time()
+        room_name = ""
+        if self.session is not None:
+            room_name = (self.session.room_info.room_name or "").strip()
+        if room_name:
+            text = (f"سلام @{user.username} به روم ( {room_name} ) "
+                    f"خوش آمدی❤️ امیدوارم اوقات خوبی را سپری کنی ✨️")
+        else:
+            text = (f"سلام @{user.username} خوش آمدی❤️ "
+                    f"امیدوارم اوقات خوبی را سپری کنی ✨️")
+        ok = await self._call("welcome", self.api.chat(text))
+        print(f"[welcome] {user.username} ok={ok}", flush=True)
 
     async def on_user_leave(self, user: User) -> None:
-        self._seen.pop(user.id, None)
+        was_here = self._seen.pop(user.id, None) is not None
+        if self._is_self(user):
+            return
+        if time.time() - self._farewelled.get(user.id, 0) < 30:
+            return
+        # A leave for someone we never saw may be a stale/duplicate
+        # event after reconnect; only farewell known room members,
+        # unless we have greeted them before.
+        if not was_here and user.id not in self._greeted:
+            return
+        self._farewelled[user.id] = time.time()
+        text = f"خداحافظ @{user.username} 👋 امیدوارم بازم ببینمت ❤️"
+        ok = await self._call("goodbye", self.api.chat(text))
+        print(f"[goodbye] {user.username} ok={ok}", flush=True)
 
     async def on_user_move(self, user: User, position: Location) -> None:
         self._seen[user.id] = (time.time(), position)
