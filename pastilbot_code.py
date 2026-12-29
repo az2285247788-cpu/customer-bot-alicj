@@ -49,6 +49,8 @@ class PastiLBot(Bot):
         self._priv_cache: dict[str, tuple[float, bool]] = {}
         self._restore_task: asyncio.Task | None = None
         self._restore_done = False  # restore once per process, never loop
+        self._seen: dict[str, tuple[float, Location]] = {}
+        self._move_lock = asyncio.Lock()
 
     # ---- place memory: one permanent spot per room ----
     def _load_state(self) -> dict:
@@ -119,22 +121,26 @@ class PastiLBot(Bot):
             return False
 
     async def _go_to_spot(self, dest: Position) -> bool:
-        # Walk ONLY. Teleporting the bot onto the caller's exact spot
-        # made the server end the connection right after "go to spot
-        # ok" (live log, every time), so self-teleport is removed.
-        # Try nearby offsets so the bot stands next to the caller,
-        # not exactly on top of them.
-        offsets = [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0),
-                   (1.5, 0.0), (-1.5, 0.0), (0.0, 1.5), (0.0, -1.5)]
-        for dx, dz in offsets:
-            target = Position(dest.x + dx, dest.y, dest.z + dz, dest.facing)
-            print(f"[place] walk to x={target.x} y={target.y} z={target.z}",
-                  flush=True)
-            if await self._call("move", self.api.move_to(target)):
-                print("[place] walk ok", flush=True)
-                return True
-            await asyncio.sleep(0.5)
-        print("[place] walk failed on all offsets", flush=True)
+        # Walk ONLY, one move at a time. Exact caller Position first
+        # (the object the server itself reported), then nearby offsets,
+        # then the same points with floor height y=0. Teleporting the
+        # bot made the server end the connection, so it stays removed.
+        targets = [dest]
+        for dx, dz in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0),
+                       (-1.0, -1.0), (1.5, 0.0), (-1.5, 0.0)]:
+            targets.append(Position(dest.x + dx, dest.y, dest.z + dz,
+                                    dest.facing))
+        if dest.y != 0.0:
+            targets += [Position(t.x, 0.0, t.z, t.facing) for t in targets]
+        async with self._move_lock:
+            for target in targets:
+                print(f"[place] walk to x={target.x} y={target.y} "
+                      f"z={target.z}", flush=True)
+                if await self._call("move", self.api.move_to(target)):
+                    print("[place] walk ok", flush=True)
+                    return True
+                await asyncio.sleep(1.0)
+        print("[place] walk failed on all targets", flush=True)
         return False
 
     async def _restore(self, dest: Position) -> None:
@@ -177,13 +183,16 @@ class PastiLBot(Bot):
     # Roster tracking: without these handlers the SDK never sends
     # join/leave/move events and caller positions go stale.
     async def on_user_join(self, user: User, position: Location) -> None:
-        pass
+        self._seen[user.id] = (time.time(), position)
 
     async def on_user_leave(self, user: User) -> None:
-        pass
+        self._seen.pop(user.id, None)
 
     async def on_user_move(self, user: User, position: Location) -> None:
-        pass
+        self._seen[user.id] = (time.time(), position)
+        if user.username.lower() == OWNER_USERNAME.lower():
+            print(f"[place] move event {user.username}: {position!r}",
+                  flush=True)
 
     async def on_error(self, error: Exception, event) -> None:
         print(f"[bot] error: {error!r}", flush=True)
@@ -198,21 +207,48 @@ class PastiLBot(Bot):
                 print(f"[place] 'ربات بیا' denied for {user.username}",
                       flush=True)
                 return
-            entry = self.room.find(user.username)
-            if entry is None or not isinstance(entry.location, Position):
-                # Roster may be stale; refresh once and look again.
-                await self._call("refresh", self.refresh_room())
-                entry = self.room.find(user.username)
-            if entry is None or not isinstance(entry.location, Position):
+            # Roster positions went stale live (same coordinates after
+            # the caller moved), so always ask the server fresh.
+            roster = self.room.find(user.username)
+            print(f"[place] roster {user.username}: "
+                  f"{roster.location!r}" if roster else
+                  f"[place] roster {user.username}: missing", flush=True)
+            seen = self._seen.get(user.id)
+            print(f"[place] last move event {user.username}: "
+                  f"{seen[1]!r} age={time.time() - seen[0]:.1f}s"
+                  if seen else
+                  f"[place] last move event {user.username}: none",
+                  flush=True)
+            pos = None
+            try:
+                fresh = await asyncio.wait_for(
+                    self.api.list_room_users(), timeout=15)
+                for entry in fresh:
+                    self._seen[entry.user.id] = (time.time(),
+                                                  entry.location)
+                    if entry.user.id == user.id:
+                        print(f"[place] fresh server {user.username}: "
+                              f"{entry.location!r}", flush=True)
+                        if isinstance(entry.location, Position):
+                            pos = entry.location
+            except Exception as e:
+                print(f"[place] fresh position failed: {e!r}", flush=True)
+            if pos is None and seen and isinstance(seen[1], Position) \
+                    and time.time() - seen[0] < 120:
+                pos = seen[1]
+                print("[place] using last move event position", flush=True)
+            if pos is None:
                 print(f"[place] caller {user.username} position not found",
                       flush=True)
                 return
-            pos = entry.location
+            if self._restore_task and not self._restore_task.done():
+                self._restore_task.cancel()
             self._room()["com_spot"] = {"x": pos.x, "y": pos.y, "z": pos.z,
                                         "facing": pos.facing}
             self._save()
             print(f"[place] spot saved for {self._room_key()} "
-                  f"by {user.username}", flush=True)
+                  f"by {user.username} at x={pos.x} y={pos.y} z={pos.z}",
+                  flush=True)
             await self._go_to_spot(pos)
         except Exception as e:
             print(f"[place] 'ربات بیا' error: {e!r}", flush=True)
