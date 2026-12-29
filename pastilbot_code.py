@@ -55,12 +55,24 @@ locking the room owner is refused with a clear message.
 Feature 14: status for everyone. "وضعیت" reports the room name,
 AI on/off, teleport on/off, spam on/off and other short useful
 info (dance, points set, locked players, bot admins, owner).
+Feature 15: commands in DM. Every room command also works when
+sent to the bot in private messages, with the same access level;
+replies go to the DM. The exact 1/2/3 DM menu stays for every
+other private message.
+Feature 16: teleport a player to a point. Privileged roles can
+write "p1 @username" / "g1 @username" (up to 9) to teleport that
+player to the saved point.
+Feature 17: gold tip, bot owner ONLY. "تیپ ۱۰۰ @username" tips
+that player 100 gold from the bot wallet (Persian or Latin
+digits; other amounts are sent as several gold bars). If the
+wallet balance is not enough, the bot says so clearly.
 No other features. Token and room come ONLY from env. Never put a
 token here.
 """
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import datetime
 import json
 import math
@@ -90,6 +102,15 @@ TAKE_RATE_WAIT = 3.0  # teleport rate-limit cooldown before retry pass
 LOCK_TOL = 0.3  # locked player farther than this is returned
 LOCK_RETURN_THROTTLE = 0.5  # min seconds between return teleports
 LOCK_POLL_INTERVAL = 2.0  # backup roster check for locked players
+TIP_MAX = 1_000_000  # largest single "تیپ" command, in gold
+TIP_DELAY = 0.25  # pause between gold bars (tip rate limit)
+# Gold bars the server accepts for tips: (recipient gold, bar id).
+# The sender pays a little more than the recipient gets (fee).
+GOLD_BARS = [(10000, "gold_bar_10k"), (5000, "gold_bar_5000"),
+             (1000, "gold_bar_1k"), (500, "gold_bar_500"),
+             (100, "gold_bar_100"), (50, "gold_bar_50"),
+             (10, "gold_bar_10"), (5, "gold_bar_5"),
+             (1, "gold_bar_1")]
 
 # Alireza's chosen self-dance cycle, in his exact order.
 SELF_DANCES = [
@@ -150,6 +171,12 @@ DM_FEATURES_TEXT = (
     "نمی‌تونه راه بره؛ با «حذف قفل @username» آزاد می‌شه\n"
     "📊 وضعیت — بنویس «وضعیت» تا بگم تو چه رومی‌ام و هوش مصنوعی، "
     "تلپورت و اسپم روشنن یا خاموش\n"
+    "💌 دستورها توی پیوی — هر دستوری که توی روم کار می‌کنه، توی "
+    "پیوی من هم کار می‌کنه\n"
+    "📍 تلپورت پلیر به نقطه — مالک‌ها و ادمین‌ها با p1 @username "
+    "یا g1 @username اون پلیر رو می‌برن به اون نقطه\n"
+    "💛 تیپ گلد — فقط صاحب ربات با «تیپ ۱۰۰ @username» به اون "
+    "پلیر گلد تیپ می‌کنه\n"
     "\n"
     "میتونی منو رنت کنی ازش 😍"
 )
@@ -173,7 +200,8 @@ HELP_CHUNKS = [
     "🎲 تاس — تاس می‌ندازم\n"
     "😂 جوک — جوک می‌گم\n"
     "🤖 !سؤالت — وقتی هوش مصنوعی روشنه ازش بپرس\n"
-    "📍 p1 تا p9 — تلپورت به اون نقطه (برای همه)",
+    "📍 p1 تا p9 — تلپورت به اون نقطه (برای همه)\n"
+    "💌 همه دستورها توی پیوی ربات هم کار می‌کنن",
     "🛡️ لیست ادمین — لیست ادمین‌های ربات\n"
     "📊 وضعیت — وضعیت ربات و روم رو می‌گم\n"
     "💌 پیوی ربات — منوی قیمت رنت و قابلیت‌ها",
@@ -188,9 +216,11 @@ HELP_CHUNKS = [
     "📣 setspam متن / spam 15 / stopspam — اسپم",
     "📍 g1 تا g9 — تلپورت مخصوص مالک‌ها و ادمین‌ها\n"
     "📍 setp1 و setg1 — تنظیم نقطه p1 و g1 (تا ۹)\n"
-    "📍 خاموش تلپورت / روشن تلپورت — خاموش و روشن کردن تلپورت p/g",
+    "📍 خاموش تلپورت / روشن تلپورت — خاموش و روشن کردن تلپورت p/g\n"
+    "📍 p1 @username / g1 @username — اون پلیر رو ببر به اون نقطه",
     "— فقط مالک ربات —\n"
     "🛡️ ادمین @username / حذف ادمین @username\n"
+    "💛 تیپ ۱۰۰ @username — به اون پلیر ۱۰۰ گلد تیپ کن\n"
     "— فقط مالک ربات و مالک روم —\n"
     "🤖 هوش مصنوعی روشن / هوش مصنوعی خاموش",
 ]
@@ -215,6 +245,55 @@ def _dm_reply(text: str) -> str:
     if key in ("3", "۳", "صاحبرباتکیه", "صاحبربات"):
         return DM_OWNER_TEXT
     return DM_MENU_TEXT
+
+
+_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩",
+                        "01234567890123456789")
+
+
+def _command_text(message: str) -> str:
+    """Normalized command text: no leading "!", single spaces,
+    ZWNJ as space, Persian/Arabic digits as Latin."""
+    text = " ".join((message or "").strip().lstrip("!").split())
+    return text.replace("‌", " ").translate(_DIGITS)
+
+
+def _is_command(message: str) -> bool:
+    """True when a DM text is a known room command (feature 15).
+
+    Anything else in DM keeps Alireza's exact 1/2/3 menu.
+    """
+    raw = (message or "").strip()
+    text = _command_text(message)
+    if text in ("ربات بیا", "دنس بعدی", "stop", "استاپ", "تاس",
+                "جوک", "لیست ادمین", "شبیه", "وضعیت", "help",
+                "هوش مصنوعی روشن", "هوش مصنوعی خاموش",
+                "خاموش تلپورت", "روشن تلپورت", "stopspam",
+                "setspam", "spam"):
+        return True
+    if text.lower() in ("help", "stop"):
+        return True
+    if text.startswith(("شبیه ", "بیارش ", "ببرم ", "ادمین ",
+                        "حذف ادمین ", "قفل ", "حذف قفل ",
+                        "setspam ", "spam ", "تیپ ")):
+        return True
+    if re.fullmatch(r"set[pg][1-9]", text.lower()):
+        return True
+    if re.fullmatch(r"[pg][1-9](\s+@?\S+)?", text.lower()):
+        return True
+    # "!" question for the AI (feature 10), like in room chat.
+    return raw.startswith("!") and len(raw) > 1
+
+
+def _tip_bars(amount: int) -> list[tuple[int, str]]:
+    """Split a tip amount into the gold bars the server accepts."""
+    bars = []
+    left = amount
+    for value, bar in GOLD_BARS:
+        while left >= value:
+            bars.append((value, bar))
+            left -= value
+    return bars
 
 
 def _dance_index(room: dict) -> int:
@@ -440,6 +519,11 @@ class PastiLBot(Bot):
         self._lock_task: asyncio.Task | None = None
         self._lock_inflight: set[str] = set()
         self._lock_absent_logged: set[str] = set()
+        # Feature 15: while a DM command runs, replies go to that
+        # conversation instead of room chat; count them so silent
+        # commands can still confirm in DM.
+        self._dm_ctx: contextvars.ContextVar = contextvars.ContextVar(
+            "pastil_dm_ctx", default=None)
 
     # ---- place memory: one permanent spot per room ----
     def _load_state(self) -> dict:
@@ -453,10 +537,12 @@ class PastiLBot(Bot):
                     data["rooms"] = {}
                 if not isinstance(data.get("admins"), list):
                     data["admins"] = []
+                if not isinstance(data.get("known_users"), dict):
+                    data["known_users"] = {}
                 return data
         except Exception:
             pass
-        return {"rooms": {}, "admins": []}
+        return {"rooms": {}, "admins": [], "known_users": {}}
 
     def _save(self) -> None:
         try:
@@ -523,6 +609,89 @@ class PastiLBot(Bot):
     def _is_room_owner(self, user: User) -> bool:
         return self.session is not None and \
             user.id == self.session.room_info.owner_id
+
+    # ---- feature 15: commands in DM ----
+    def _remember_user(self, user: User, save: bool = True) -> None:
+        # A DM event carries only the sender id, never the username,
+        # so remember id -> username for everyone seen in the room;
+        # that is how the bot owner / bot admins are recognized in
+        # DM with the same access level as in room chat.
+        if not user.id or not user.username:
+            return
+        known = self._state.setdefault("known_users", {})
+        if known.get(user.id) == user.username:
+            return
+        known[user.id] = user.username
+        while len(known) > 500:  # keep the file small, newest last
+            known.pop(next(iter(known)))
+        if save:
+            self._save()
+
+    async def _resolve_dm_user(self, user_id: str) -> User:
+        # Fresh room roster first (exact username), then remembered
+        # users; an unknown sender still gets everyone-level access,
+        # and room-owner / room-admin checks work by id alone.
+        try:
+            fresh = await asyncio.wait_for(
+                self.api.list_room_users(), timeout=15)
+            for entry in fresh:
+                self._seen[entry.user.id] = (time.time(),
+                                              entry.location)
+                self._remember_user(entry.user, save=False)
+                if entry.user.id == user_id:
+                    self._save()
+                    return entry.user
+        except Exception as e:
+            print(f"[dm] roster failed: {e!r}", flush=True)
+        self._save()
+        known = self._state.get("known_users", {})
+        return User(id=user_id, username=str(known.get(user_id, "")))
+
+    async def _dm_access_ok(self, user: User, message: str) -> bool:
+        # Same access level as room chat; in DM a denied command
+        # gets a clear reply instead of room chat's silence.
+        text = _command_text(message)
+        if text in ("هوش مصنوعی روشن", "هوش مصنوعی خاموش"):
+            return self._is_bot_owner(user) or \
+                self._is_room_owner(user)
+        if text.startswith(("ادمین ", "حذف ادمین ", "تیپ ")):
+            return self._is_bot_owner(user)
+        if text in ("ربات بیا", "دنس بعدی", "stop", "استاپ",
+                    "شبیه") or text.startswith("شبیه "):
+            return self._is_owner(user)
+        if text in ("خاموش تلپورت", "روشن تلپورت", "stopspam",
+                    "setspam", "spam") or \
+                text.startswith(("بیارش ", "ببرم ", "قفل ",
+                                 "حذف قفل ", "setspam ", "spam ")) or \
+                re.fullmatch(r"set[pg][1-9]", text.lower()):
+            return await self._is_privileged(user)
+        target = re.fullmatch(r"([pg])[1-9](\s+@?\S+)?",
+                              text.lower())
+        if target:
+            # Bare p = everyone; bare g and p/g with a target
+            # player = privileged roles only.
+            if target.group(1) == "p" and not target.group(2):
+                return True
+            return await self._is_privileged(user)
+        return True  # everyone: help, status, dice, joke, AI, list
+
+    def _reply_coro(self, text: str):
+        # Reply sink for command handling: DM conversation while a
+        # DM command runs, room chat otherwise.
+        ctx = self._dm_ctx.get()
+        if ctx is None:
+            return self.api.chat(text)
+
+        async def send():
+            ctx["replies"] += 1
+            await self.api.send_message(ctx["conversation_id"], text)
+        return send()
+
+    async def _dm_ack(self, text: str) -> None:
+        # Confirm a normally-silent command, in DM only.
+        ctx = self._dm_ctx.get()
+        if ctx is not None:
+            await self._call("dm", self._reply_coro(text))
 
     # ---- feature 2: self-dance cycle ----
     def _start_dance(self) -> None:
@@ -738,6 +907,8 @@ class PastiLBot(Bot):
             for entry in await asyncio.wait_for(
                     self.api.list_room_users(), timeout=15):
                 self._seen[entry.user.id] = (time.time(), entry.location)
+                self._remember_user(entry.user, save=False)
+            self._save()
         except Exception as e:
             print(f"[welcome] roster seed failed: {e!r}", flush=True)
         # Every entry into the room re-checks the saved spot, even
@@ -771,6 +942,7 @@ class PastiLBot(Bot):
             user.username.lower() == BOT_USERNAME.lower()
 
     async def on_user_join(self, user: User, position: Location) -> None:
+        self._remember_user(user)
         already_here = user.id in self._seen
         self._seen[user.id] = (time.time(), position)
         if isinstance(position, Position):
@@ -999,17 +1171,54 @@ class PastiLBot(Bot):
             text = getattr(latest, "content", "") or ""
             print(f"[dm] from {user_id}: {text!r} "
                   f"new={is_new_conversation}", flush=True)
-            reply = _dm_reply(text)
-            await asyncio.wait_for(
-                self.api.send_message(conversation_id, reply), timeout=15)
             if msg_id:
                 self._dm_handled[conversation_id] = msg_id
+            # Feature 15: a known room command runs in DM with the
+            # same access level; the exact 1/2/3 menu options and
+            # every other private message keep the menu reply.
+            menu_reply = _dm_reply(text)
+            if menu_reply is DM_MENU_TEXT and _is_command(text):
+                sender_id = sender or user_id
+                user = await self._resolve_dm_user(sender_id)
+                print(f"[dm] command from @{user.username or '?'} "
+                      f"({sender_id}): {text!r}", flush=True)
+                if not await self._dm_access_ok(user, text):
+                    await asyncio.wait_for(
+                        self.api.send_message(
+                            conversation_id,
+                            "این دستور برای تو نیست 😕"), timeout=15)
+                    print(f"[dm] command denied for "
+                          f"@{user.username or '?'}: {text!r}",
+                          flush=True)
+                    return
+                await self.on_chat(user, text,
+                                   _dm_conversation=conversation_id)
+                return
+            reply = menu_reply
+            await asyncio.wait_for(
+                self.api.send_message(conversation_id, reply), timeout=15)
             print(f"[dm] replied to {user_id}: {reply.splitlines()[0]!r}",
                   flush=True)
         except Exception as e:
             print(f"[dm] error: {e!r}", flush=True)
 
-    async def on_chat(self, user: User, message: str) -> None:
+    async def on_chat(self, user: User, message: str,
+                      _dm_conversation: str | None = None) -> None:
+        self._remember_user(user)
+        if _dm_conversation is None:
+            await self._handle_chat(user, message)
+            return
+        ctx = {"conversation_id": _dm_conversation, "replies": 0}
+        token = self._dm_ctx.set(ctx)
+        try:
+            await self._handle_chat(user, message)
+            if ctx["replies"] == 0:
+                # Silent-in-room command: confirm in DM.
+                await self._call("dm", self._reply_coro("انجام شد ✅"))
+        finally:
+            self._dm_ctx.reset(token)
+
+    async def _handle_chat(self, user: User, message: str) -> None:
         print(f"[chat] {user.username}: {message!r}", flush=True)
         text = " ".join((message or "").strip().lstrip("!").split())
         # Feature 4: spam commands (privileged roles).
@@ -1035,14 +1244,14 @@ class PastiLBot(Bot):
             self._save()
             reply = ("هوش مصنوعی روشن شد 🤖 با ! اول پیام ازم بپرس"
                      if on else "هوش مصنوعی خاموش شد 🤖")
-            ok = await self._call("ai", self.api.chat(reply))
+            ok = await self._call("ai", self._reply_coro(reply))
             print(f"[ai] {'on' if on else 'off'} by {user.username} "
                   f"ok={ok}", flush=True)
             return
         # Feature 11: help for everyone, any case.
         if text.lower() == "help":
             for chunk in HELP_CHUNKS:
-                ok = await self._call("help", self.api.chat(chunk))
+                ok = await self._call("help", self._reply_coro(chunk))
                 print(f"[help] chunk for {user.username} ok={ok}",
                       flush=True)
                 await asyncio.sleep(0.4)
@@ -1089,7 +1298,7 @@ class PastiLBot(Bot):
                 f"{'، '.join('@' + n for n in locked_names) if locked_names else 'هیچ‌کس'}\n"
                 f"🛡️ ادمین‌های ربات: "
                 f"{'، '.join('@' + a for a in admins) if admins else 'هیچ‌کس'}")
-            ok = await self._call("status", self.api.chat(reply))
+            ok = await self._call("status", self._reply_coro(reply))
             print(f"[status] for {user.username} ok={ok}", flush=True)
             return
         # Feature 12: p/g teleport points.
@@ -1098,7 +1307,10 @@ class PastiLBot(Bot):
         pg_lower = pg_text.lower()
         toggle_text = pg_text.replace("‌", " ")
         set_match = re.fullmatch(r"set([pg])([1-9])", pg_lower)
-        go_match = re.fullmatch(r"([pg])([1-9])", pg_lower)
+        # Feature 16: "p1 @username" / "g1 @username" teleports
+        # that player to the point (privileged roles only).
+        go_match = re.fullmatch(r"([pg])([1-9])(?:\s+@?(\S+))?",
+                                pg_text, re.IGNORECASE)
         if toggle_text in ("خاموش تلپورت", "روشن تلپورت") \
                 or set_match or go_match:
             room = self._room()
@@ -1112,7 +1324,7 @@ class PastiLBot(Bot):
                 self._save()
                 reply = ("تلپورت روشن شد 📍" if on
                          else "تلپورت خاموش شد 📍")
-                ok = await self._call("points", self.api.chat(reply))
+                ok = await self._call("points", self._reply_coro(reply))
                 print(f"[points] teleport {'on' if on else 'off'} "
                       f"by {user.username} ok={ok}", flush=True)
                 return
@@ -1142,7 +1354,7 @@ class PastiLBot(Bot):
                 if pos is None:
                     pos = self._floor_seen.get(user.id)
                 if pos is None:
-                    await self._call("points", self.api.chat(
+                    await self._call("points", self._reply_coro(
                         f"نشد نقطه {name} رو تنظیم کنم 😕"))
                     return
                 points = room.setdefault("points", {})
@@ -1153,18 +1365,21 @@ class PastiLBot(Bot):
                 self._save()
                 print(f"[points] {name} set by {user.username} at "
                       f"x={pos.x} y={pos.y} z={pos.z}", flush=True)
-                await self._call("points", self.api.chat(
+                await self._call("points", self._reply_coro(
                     f"نقطه {name} تنظیم شد 📍"))
                 return
-            # go_match: p for everyone, g privileged only.
-            kind, num = go_match.group(1), go_match.group(2)
+            # go_match: bare p for everyone; bare g and p/g with a
+            # target player are privileged only.
+            kind, num = go_match.group(1).lower(), go_match.group(2)
+            target_name = (go_match.group(3) or "").strip()
             name = f"{kind}{num}"
-            if kind == "g" and not await self._is_privileged(user):
+            if (kind == "g" or target_name) and \
+                    not await self._is_privileged(user):
                 print(f"[points] {name} denied for {user.username}",
                       flush=True)
                 return
             if not room.get("teleport_on", True):
-                await self._call("points", self.api.chat(
+                await self._call("points", self._reply_coro(
                     "تلپورت خاموشه 😕"))
                 print(f"[points] {name} while off by "
                       f"{user.username}", flush=True)
@@ -1173,28 +1388,65 @@ class PastiLBot(Bot):
             dest = _valid_spot(points.get(name)) \
                 if isinstance(points, dict) else None
             if dest is None:
-                await self._call("points", self.api.chat(
+                await self._call("points", self._reply_coro(
                     f"نقطه {name} تنظیم نشده 😕"))
                 print(f"[points] {name} not set, asked by "
                       f"{user.username}", flush=True)
                 return
+            move_user, move_label = user, user.username
+            if target_name:
+                move_user = None
+                try:
+                    fresh = await asyncio.wait_for(
+                        self.api.list_room_users(), timeout=15)
+                    for entry in fresh:
+                        self._seen[entry.user.id] = (
+                            time.time(), entry.location)
+                        self._remember_user(entry.user, save=False)
+                        if entry.user.username.lower() == \
+                                target_name.lower():
+                            move_user = entry.user
+                except Exception as e:
+                    print(f"[points] roster failed: {e!r}",
+                          flush=True)
+                if move_user is None:
+                    found = self.room.find(target_name)
+                    if found is not None:
+                        move_user = found.user
+                if move_user is None:
+                    print(f"[points] @{target_name} not in room",
+                          flush=True)
+                    await self._call("points", self._reply_coro(
+                        f"@{target_name} تو روم نیست، نشد 😕"))
+                    return
+                move_label = move_user.username
+                if self._is_self(move_user):
+                    # Never teleport the bot itself: place memory
+                    # owns where the bot stands.
+                    await self._call("points", self._reply_coro(
+                        "منو نمی‌تونم تلپورت کنم، بنویس «ربات بیا» 😕"))
+                    return
             try:
                 await asyncio.wait_for(
-                    self.api.teleport_user(user.id, dest), timeout=15)
+                    self.api.teleport_user(move_user.id, dest),
+                    timeout=15)
             except Exception as e:
                 print(f"[points] {name} teleport of "
-                      f"{user.username} refused: {e!r}", flush=True)
+                      f"{move_label} refused: {e!r}", flush=True)
                 if "moderator rights" in str(e).lower():
                     reply = ("مالک روم رو نمی‌تونم تلپورت کنم 😕 "
                              "سرور اجازه نمی‌ده")
+                elif target_name:
+                    reply = f"نشد @{move_label} رو ببرم به نقطه {name} 😕"
                 else:
                     reply = f"نشد ببرمت به نقطه {name} 😕"
-                await self._call("points", self.api.chat(reply))
+                await self._call("points", self._reply_coro(reply))
                 return
-            print(f"[points] {user.username} teleported to {name} "
-                  f"x={dest.x} z={dest.z}", flush=True)
-            await self._call("points", self.api.chat(
-                f"@{user.username} رفت به نقطه {name} 📍"))
+            print(f"[points] {move_label} teleported to {name} "
+                  f"x={dest.x} z={dest.z} by {user.username}",
+                  flush=True)
+            await self._call("points", self._reply_coro(
+                f"@{move_label} رفت به نقطه {name} 📍"))
             return
         raw_msg = (message or "").strip()
         if raw_msg.startswith("!") and len(raw_msg) > 1:
@@ -1207,19 +1459,19 @@ class PastiLBot(Bot):
                            "هوش مصنوعی روشن", "هوش مصنوعی خاموش")
                 or q_text.startswith(("شبیه ", "بیارش ", "ببرم ",
                                       "ادمین ", "حذف ادمین ",
-                                      "قفل ", "حذف قفل "))
+                                      "قفل ", "حذف قفل ", "تیپ "))
                 or cmd in ("setspam", "spam", "stopspam"))
             if question and not known:
                 if not self._room().get("ai_on"):
                     print(f"[ai] question while off from "
                           f"{user.username}: {question!r}", flush=True)
-                    await self._call("ai", self.api.chat(
+                    await self._call("ai", self._reply_coro(
                         "هوش مصنوعی خاموشه 🤖"))
                     return
                 q = question.strip(" !؟?،,") or question
                 local = _local_answer(q)
                 if local:  # instant, never waits on AI cooldown
-                    ok = await self._call("ai", self.api.chat(local))
+                    ok = await self._call("ai", self._reply_coro(local))
                     print(f"[ai] local for {user.username} ok={ok}: "
                           f"{local!r}", flush=True)
                     return
@@ -1234,10 +1486,120 @@ class PastiLBot(Bot):
                 hist = hist + [{"role": "user", "content": q},
                                {"role": "assistant", "content": ans}]
                 self._ai_hist[user.id] = hist[-6:]
-                ok = await self._call("ai", self.api.chat(ans))
+                ok = await self._call("ai", self._reply_coro(ans))
                 print(f"[ai] answer for {user.username} ok={ok}: "
                       f"{ans!r}", flush=True)
                 return
+        # Feature 17: gold tip, bot owner ONLY (it is the bot's
+        # gold). "تیپ ۱۰۰ @username" tips that player 100 gold;
+        # Persian/Latin digits; amounts the server has no single
+        # gold bar for are sent as several bars.
+        tip_text = _command_text(message)
+        if tip_text.startswith("تیپ "):
+            if not self._is_bot_owner(user):
+                print(f"[tip] denied for {user.username}",
+                      flush=True)
+                return
+            tip_match = re.fullmatch(
+                r"تیپ\s+([0-9][0-9,٬]*)\s+@?(\S+)", tip_text)
+            if not tip_match:
+                await self._call("tip", self._reply_coro(
+                    "اینجوری بنویس: تیپ ۱۰۰ @username 💛"))
+                return
+            amount = int(tip_match.group(1).replace(",", "")
+                         .replace("٬", ""))
+            target_name = tip_match.group(2).strip()
+            if amount <= 0 or amount > TIP_MAX:
+                await self._call("tip", self._reply_coro(
+                    f"مبلغ تیپ باید بین ۱ تا {TIP_MAX:,} گلد باشه 💛"))
+                return
+            target_user = None
+            try:
+                fresh = await asyncio.wait_for(
+                    self.api.list_room_users(), timeout=15)
+                for entry in fresh:
+                    self._seen[entry.user.id] = (time.time(),
+                                                  entry.location)
+                    self._remember_user(entry.user, save=False)
+                    if entry.user.username.lower() == \
+                            target_name.lower():
+                        target_user = entry.user
+            except Exception as e:
+                print(f"[tip] roster failed: {e!r}", flush=True)
+            if target_user is None:
+                found = self.room.find(target_name)
+                if found is not None:
+                    target_user = found.user
+            if target_user is None:
+                print(f"[tip] @{target_name} not in room",
+                      flush=True)
+                await self._call("tip", self._reply_coro(
+                    f"@{target_name} تو روم نیست، نشد تیپ کنم 😕"))
+                return
+            label = target_user.username
+            if self._is_self(target_user):
+                await self._call("tip", self._reply_coro(
+                    "به خودم نمی‌تونم تیپ کنم 😕"))
+                return
+            bars = _tip_bars(amount)
+            try:
+                balance = await asyncio.wait_for(
+                    self.api.gold(), timeout=15)
+            except Exception as e:
+                print(f"[tip] gold check failed: {e!r}", flush=True)
+                await self._call("tip", self._reply_coro(
+                    "نشد موجودی گلد ربات رو چک کنم 😕"))
+                return
+            # The sender pays a fee on top of each bar (e.g. 11
+            # gold for a 10 bar); for multi-bar tips require the
+            # estimated total first so a tip never half-sends.
+            needed = amount if len(bars) == 1 else \
+                math.ceil(amount * 1.1)
+            if balance < needed:
+                print(f"[tip] insufficient: balance={balance} "
+                      f"amount={amount} needed~{needed}",
+                      flush=True)
+                await self._call("tip", self._reply_coro(
+                    f"گلد ربات کافی نیست 😕 موجودی: {balance:,} گلد، "
+                    f"برای تیپ {amount:,} گلد حدود {needed:,} گلد "
+                    f"لازمه"))
+                return
+            sent = 0
+            for value, bar in bars:
+                try:
+                    paid = await asyncio.wait_for(
+                        self.api.tip(target_user.id, bar), timeout=15)
+                except Exception as e:
+                    print(f"[tip] {bar} to @{label} failed after "
+                          f"{sent}: {e!r}", flush=True)
+                    if sent:
+                        reply = (f"فقط {sent:,} گلد به @{label} تیپ "
+                                 f"شد، بقیه‌اش نشد 😕")
+                    else:
+                        reply = f"نشد به @{label} تیپ کنم 😕"
+                    await self._call("tip", self._reply_coro(reply))
+                    return
+                if not paid:
+                    print(f"[tip] insufficient funds mid-tip: "
+                          f"sent={sent} amount={amount}",
+                          flush=True)
+                    if sent:
+                        reply = (f"فقط {sent:,} گلد به @{label} تیپ "
+                                 f"شد، گلد ربات تموم شد 😕")
+                    else:
+                        reply = (f"گلد ربات کافی نیست 😕 موجودی: "
+                                 f"{balance:,} گلد")
+                    await self._call("tip", self._reply_coro(reply))
+                    return
+                sent += value
+                if sent < amount:
+                    await asyncio.sleep(TIP_DELAY)
+            print(f"[tip] {amount} gold to @{label} by "
+                  f"{user.username} bars={[b for _, b in bars]}",
+                  flush=True)
+            await self._call("tip", self._reply_coro(
+                f"به @{label} مقدار {amount:,} گلد تیپ شد 💛"))
+            return
         # Feature 13: lock/unlock a player (privileged roles).
         # "قفل @username" locks them where they stand; every move
         # away teleports them back (see _enforce_lock).
@@ -1261,7 +1623,7 @@ class PastiLBot(Bot):
                             str(info.get("username", "")).lower()
                             == target_name.lower()), None)
                 if hit is None:
-                    await self._call("lock", self.api.chat(
+                    await self._call("lock", self._reply_coro(
                         f"@{target_name} قفل نیست 😕"))
                     print(f"[lock] unlock @{target_name} by "
                           f"{user.username}: not locked", flush=True)
@@ -1272,7 +1634,7 @@ class PastiLBot(Bot):
                 self._save()
                 print(f"[lock] @{label} unlocked by {user.username}",
                       flush=True)
-                await self._call("lock", self.api.chat(
+                await self._call("lock", self._reply_coro(
                     f"@{label} آزاد شد 🔓"))
                 return
             # Lock: fresh server position of the target.
@@ -1294,12 +1656,12 @@ class PastiLBot(Bot):
                     target_entry = found
             if target_entry is None:
                 print(f"[lock] @{target_name} not in room", flush=True)
-                await self._call("lock", self.api.chat(
+                await self._call("lock", self._reply_coro(
                     f"@{target_name} تو روم نیست، نشد 😕"))
                 return
             label = target_entry.user.username
             if self._is_self(target_entry.user):
-                await self._call("lock", self.api.chat(
+                await self._call("lock", self._reply_coro(
                     "خودمو نمی‌تونم قفل کنم 😕"))
                 return
             if self._is_room_owner(target_entry.user):
@@ -1307,7 +1669,7 @@ class PastiLBot(Bot):
                 # lock on them could never hold; say so clearly.
                 print(f"[lock] room owner @{label} cannot be locked",
                       flush=True)
-                await self._call("lock", self.api.chat(
+                await self._call("lock", self._reply_coro(
                     "مالک روم رو نمی‌تونم قفل کنم 😕 سرور اجازه نمی‌ده"))
                 return
             pos = target_entry.location \
@@ -1315,7 +1677,7 @@ class PastiLBot(Bot):
             if pos is None:
                 pos = self._floor_seen.get(target_entry.user.id)
             if pos is None:
-                await self._call("lock", self.api.chat(
+                await self._call("lock", self._reply_coro(
                     f"نشد @{label} رو قفل کنم 😕"))
                 return
             already = target_entry.user.id in locked
@@ -1328,7 +1690,7 @@ class PastiLBot(Bot):
                   f"x={pos.x} y={pos.y} z={pos.z} already={already}",
                   flush=True)
             self._start_lock_watcher()
-            await self._call("lock", self.api.chat(
+            await self._call("lock", self._reply_coro(
                 f"@{label} قفل شد 🔒" if not already
                 else f"@{label} از قبل قفله 🔒"))
             return
@@ -1344,7 +1706,7 @@ class PastiLBot(Bot):
                     f"@{a}" for a in admins)
             else:
                 reply = "🛡️ ربات ادمین نداره"
-            ok = await self._call("admin", self.api.chat(reply))
+            ok = await self._call("admin", self._reply_coro(reply))
             print(f"[admin] list by {user.username} ok={ok}: "
                   f"{admins!r}", flush=True)
             return
@@ -1398,7 +1760,7 @@ class PastiLBot(Bot):
                     reply = f"@{existing} از ادمینی ربات حذف شد 🛡️"
                 print(f"[admin] remove @{target_name} by "
                       f"{user.username}: {reply!r}", flush=True)
-            await self._call("admin", self.api.chat(reply))
+            await self._call("admin", self._reply_coro(reply))
             return
         if cmd in ("setspam", "spam", "stopspam"):
             if not await self._is_privileged(user):
@@ -1410,17 +1772,20 @@ class PastiLBot(Bot):
                 if not arg:
                     print("[spam] setspam without text ignored",
                           flush=True)
+                    await self._dm_ack("متن اسپم رو بنویس: setspam متن 📣")
                     return
                 room["spam_text"] = arg
                 self._save()
                 print(f"[spam] text set by {user.username}: {arg!r}",
                       flush=True)
+                await self._dm_ack("متن اسپم تنظیم شد 📣")
                 return
             if cmd == "stopspam":
                 room["spam_on"] = False
                 self._save()
                 self._stop_spam_task()
                 print(f"[spam] stopped by {user.username}", flush=True)
+                await self._dm_ack("اسپم متوقف شد 🛑")
                 return
             # cmd == "spam": optional interval in seconds (Latin or
             # Persian digits); no number keeps previous/default.
@@ -1434,10 +1799,14 @@ class PastiLBot(Bot):
                 except ValueError:
                     print(f"[spam] bad interval {arg!r} ignored",
                           flush=True)
+                    await self._dm_ack(
+                        "فاصله اسپم باید عدد باشه، مثل spam 15 📣")
                     return
             if not room.get("spam_text"):
                 print("[spam] no spam text set yet, not starting",
                       flush=True)
+                await self._dm_ack(
+                    "اول متن اسپم رو تنظیم کن: setspam متن 📣")
                 return
             room["spam_on"] = True
             room["spam_interval"] = self._spam_interval(room)
@@ -1446,6 +1815,8 @@ class PastiLBot(Bot):
                   f"{room['spam_interval']}s: {room['spam_text']!r}",
                   flush=True)
             self._start_spam()
+            await self._dm_ack(
+                f"اسپم شروع شد 📣 هر {int(room['spam_interval'])} ثانیه")
             return
         # Feature 7: dice and jokes (everyone).
         if text in ("تاس", "جوک"):
@@ -1453,7 +1824,7 @@ class PastiLBot(Bot):
                 reply = f"🎲 تاس اومد: {random.randint(1, 6)}"
             else:
                 reply = "😂 " + random.choice(JOKES)
-            ok = await self._call("fun", self.api.chat(reply))
+            ok = await self._call("fun", self._reply_coro(reply))
             print(f"[{text}] for {user.username} ok={ok}: {reply!r}",
                   flush=True)
             return
@@ -1471,6 +1842,7 @@ class PastiLBot(Bot):
                   f"{SELF_DANCES[idx][0]} ({SELF_DANCES[idx][1]})",
                   flush=True)
             self._start_dance()
+            await self._dm_ack(f"دنس بعدی: {SELF_DANCES[idx][0]}")
             return
         if text.lower() in ("stop", "استاپ"):
             if not self._is_owner(user):
@@ -1481,6 +1853,7 @@ class PastiLBot(Bot):
             self._save()
             self._stop_dance()
             print(f"[dance] stopped by {user.username}", flush=True)
+            await self._dm_ack("دنس متوقف شد 🛑")
             return
         # Feature 6: outfit copy (bot owner / room owner / bot admins).
         shabih = text.replace("‌", " ")
@@ -1513,7 +1886,7 @@ class PastiLBot(Bot):
                 if not target_id:
                     print(f"[outfit] @{target_name} not in room",
                           flush=True)
-                    await self._call("outfit", self.api.chat(
+                    await self._call("outfit", self._reply_coro(
                         f"@{target_name} تو روم نیست، نشد 😕"))
                     return
             try:
@@ -1523,12 +1896,12 @@ class PastiLBot(Bot):
             except Exception as e:
                 print(f"[outfit] copy @{target_label} failed: {e!r}",
                       flush=True)
-                await self._call("outfit", self.api.chat(
+                await self._call("outfit", self._reply_coro(
                     f"نشد اسکینم شبیه @{target_label} بشه 😕"))
                 return
             print(f"[outfit] copied @{target_label} by {user.username} "
                   f"({len(items)} items)", flush=True)
-            await self._call("outfit", self.api.chat(
+            await self._call("outfit", self._reply_coro(
                 f"اسکینم شبیه @{target_label} شد 👕"))
             return
         # Feature 8: bring/take (privileged roles).
@@ -1581,14 +1954,14 @@ class PastiLBot(Bot):
             if target_entry is None:
                 print(f"[teleport] @{target_name} not in room",
                       flush=True)
-                await self._call("teleport", self.api.chat(
+                await self._call("teleport", self._reply_coro(
                     f"@{target_name} تو روم نیست، نشد 😕"))
                 return
             target_label = target_entry.user.username
             if bring and self._is_self(target_entry.user):
                 # Never teleport the bot itself: place memory owns
                 # where the bot stands ("ربات بیا" moves it).
-                await self._call("teleport", self.api.chat(
+                await self._call("teleport", self._reply_coro(
                     "منو نمی‌تونم بیارم، بنویس «ربات بیا» 😕"))
                 return
             if caller_pos is None:
@@ -1611,7 +1984,7 @@ class PastiLBot(Bot):
                 if dest is None:
                     print(f"[teleport] 'بیارش @{target_label}' no "
                           f"destination position", flush=True)
-                    await self._call("teleport", self.api.chat(
+                    await self._call("teleport", self._reply_coro(
                         "نشد بیارمش 😕"))
                     return
                 try:
@@ -1620,12 +1993,12 @@ class PastiLBot(Bot):
                 except Exception as e:
                     print(f"[teleport] 'بیارش @{target_label}' by "
                           f"{user.username} refused: {e!r}", flush=True)
-                    await self._call("teleport", self.api.chat(
+                    await self._call("teleport", self._reply_coro(
                         "نشد بیارمش 😕"))
                     return
                 print(f"[teleport] 'بیارش @{target_label}' by "
                       f"{user.username} ok", flush=True)
-                await self._call("teleport", self.api.chat(
+                await self._call("teleport", self._reply_coro(
                     f"@{target_label} رو آوردم پیشت ✅"))
                 return
             # "ببرم": live, "بیارش" worked but one exact teleport of
@@ -1638,7 +2011,7 @@ class PastiLBot(Bot):
             if target_pos is None:
                 print(f"[teleport] 'ببرم @{target_label}' no "
                       f"destination position", flush=True)
-                await self._call("teleport", self.api.chat(
+                await self._call("teleport", self._reply_coro(
                     "نشد ببرمت 😕"))
                 return
             print(f"[teleport] 'ببرم @{target_label}' by "
@@ -1696,7 +2069,7 @@ class PastiLBot(Bot):
                                 # clearly; the bot does NOT walk
                                 # anywhere (Alireza: bot stays put).
                                 await self._call(
-                                    "teleport", self.api.chat(
+                                    "teleport", self._reply_coro(
                                         "مالک روم رو نمی‌تونم تلپورت "
                                         "کنم 😕 سرور اجازه نمی‌ده"))
                                 print(f"[teleport] 'ببرم @{target_label}'"
@@ -1725,13 +2098,13 @@ class PastiLBot(Bot):
                               flush=True)
                         if arrived is None or \
                                 self._dist(arrived, target_pos) <= 2.0:
-                            await self._call("teleport", self.api.chat(
+                            await self._call("teleport", self._reply_coro(
                                 f"بردمت پیش @{target_label} ✅"))
                             return
                         await asyncio.sleep(TAKE_RETRY_DELAY)
             print(f"[teleport] 'ببرم @{target_label}' by "
                   f"{user.username} all attempts refused", flush=True)
-            await self._call("teleport", self.api.chat("نشد ببرمت 😕"))
+            await self._call("teleport", self._reply_coro("نشد ببرمت 😕"))
             return
         if text != "ربات بیا":
             return
@@ -1774,6 +2147,8 @@ class PastiLBot(Bot):
             if pos is None:
                 print(f"[place] caller {user.username} position not found",
                       flush=True)
+                await self._dm_ack(
+                    "تو روم نیستی، نشد بیام پیشت 😕")
                 return
             if self._restore_task and not self._restore_task.done():
                 self._restore_task.cancel()
@@ -1795,5 +2170,6 @@ class PastiLBot(Bot):
                   f"x={final.x} y={final.y} z={final.z} "
                   f"facing={final.facing} verified={reached is not None}",
                   flush=True)
+            await self._dm_ack("اومدم پیشت و جام رو ذخیره کردم 🧠")
         except Exception as e:
             print(f"[place] 'ربات بیا' error: {e!r}", flush=True)
