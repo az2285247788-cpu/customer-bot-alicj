@@ -7,8 +7,12 @@ to the saved spot of the room it entered.
 Feature 2: self-dance. "دنس بعدی" (bot owner / room owner ONLY)
 cycles Alireza's 7 dances; the choice is saved per room and resumes
 after restart once the bot is back at its spot. "stop"/"استاپ" stops.
-No other features, no chat replies. Token and room come ONLY from
-env. Never put a token here.
+Feature 3: DM menu. In private messages ONLY, any text gets
+Alireza's exact menu; "1"/"۱"/"قابلیت های ربات" lists features,
+"2"/"۲"/"قیمت رنت" gives rent prices, "3"/"۳"/"صاحب ربات کیه"
+names the owner. Numbers in room chat do nothing.
+No other features. Token and room come ONLY from env. Never put a
+token here.
 """
 from __future__ import annotations
 
@@ -39,6 +43,63 @@ SELF_DANCES = [
     ("نشسته بهاری 🌸", "sit-idle-springSun", 20),
     ("نشسته بامزه 🧸", "sit-idle-cute", 20),
 ]
+
+
+# Feature 3: DM menu, Alireza's exact texts (2026-12-29).
+DM_MENU_TEXT = (
+    "سلام عزیزم ❤️✨️\n"
+    "\n"
+    "چی رو میخوای بدونی؟ \n"
+    "\n"
+    "1 قابلیت های ربات چیه؟ 🔱\n"
+    "2 قیمت رنت چنده؟ 💲\n"
+    "3 صاحب ربات کیه؟ 💡\n"
+    "\n"
+    "برای رنت به @CJ.AZ.1 پیام بده ❤️"
+)
+DM_FEATURES_TEXT = (
+    "قابلیت های ربات 🔱\n"
+    "\n"
+    "🧠 حافظه جا — با دستور «ربات بیا» میام پیشت و جام رو برای همون "
+    "روم ذخیره می‌کنم\n"
+    "🕺 دنس بعدی — ۷ تا دنس دارم و با «دنس بعدی» عوض می‌شن\n"
+    "💌 منوی پیوی — همین منویی که الان داری می‌بینی\n"
+    "\n"
+    "میتونی منو رنت کنی ازش 😍"
+)
+DM_PRICE_TEXT = (
+    "ساعتی : 250k ⏰️ \n"
+    "روزی : 1.5mil 🎀\n"
+    "هفته‌ای : 8mil \n"
+    "\n"
+    "میتونی منو رنت کنی ازش 😍"
+)
+DM_OWNER_TEXT = (
+    "صاحب من @CJ.AZ.1 است 🔱\n"
+    "\n"
+    "میتونی منو رنت کنی ازش 😍"
+)
+
+
+def _dm_key(text: str) -> str:
+    # Compare ignoring spaces/ZWNJ/punctuation and Arabic ي/ك forms,
+    # so "قابلیت‌های ربات" and "قابلیت های ربات" both match.
+    key = (text or "").strip().lower()
+    key = key.replace("ي", "ی").replace("ك", "ک")
+    for ch in " \t\r\n‌؟?.,!،":
+        key = key.replace(ch, "")
+    return key
+
+
+def _dm_reply(text: str) -> str:
+    key = _dm_key(text)
+    if key in ("1", "۱", "قابلیتهایربات", "قابلیتهایرباتچیه"):
+        return DM_FEATURES_TEXT
+    if key in ("2", "۲", "قیمترنت", "قیمترنتچنده"):
+        return DM_PRICE_TEXT
+    if key in ("3", "۳", "صاحبرباتکیه", "صاحبربات"):
+        return DM_OWNER_TEXT
+    return DM_MENU_TEXT
 
 
 def _dance_index(room: dict) -> int:
@@ -78,6 +139,7 @@ class PastiLBot(Bot):
         self._seen: dict[str, tuple[float, Location]] = {}
         self._move_lock = asyncio.Lock()
         self._dance_task: asyncio.Task | None = None
+        self._dm_handled: dict[str, str] = {}  # conversation -> msg id
 
     # ---- place memory: one permanent spot per room ----
     def _load_state(self) -> dict:
@@ -357,6 +419,46 @@ class PastiLBot(Bot):
 
     async def on_error(self, error: Exception, event) -> None:
         print(f"[bot] error: {error!r}", flush=True)
+
+    # ---- feature 3: DM menu (private messages ONLY) ----
+    async def on_message(self, user_id: str, conversation_id: str,
+                         is_new_conversation: bool) -> None:
+        # The event carries no text: read the newest message, then
+        # reply with send_message. Never answer our own message, or
+        # the reply would trigger another event and loop forever.
+        try:
+            if user_id and user_id == self._bot_id:
+                print("[dm] own event ignored", flush=True)
+                return
+            msgs = await asyncio.wait_for(
+                self.api.messages(conversation_id), timeout=15)
+            if not msgs:
+                print(f"[dm] empty conversation {conversation_id}",
+                      flush=True)
+                return
+            latest = msgs[0]
+            sender = getattr(latest, "sender_id", "") or ""
+            if sender and sender == self._bot_id:
+                print("[dm] latest is our own message, ignored",
+                      flush=True)
+                return
+            msg_id = getattr(latest, "message_id", "") or ""
+            if msg_id and self._dm_handled.get(conversation_id) == msg_id:
+                print(f"[dm] duplicate event for {msg_id}, ignored",
+                      flush=True)
+                return
+            text = getattr(latest, "content", "") or ""
+            print(f"[dm] from {user_id}: {text!r} "
+                  f"new={is_new_conversation}", flush=True)
+            reply = _dm_reply(text)
+            await asyncio.wait_for(
+                self.api.send_message(conversation_id, reply), timeout=15)
+            if msg_id:
+                self._dm_handled[conversation_id] = msg_id
+            print(f"[dm] replied to {user_id}: {reply.splitlines()[0]!r}",
+                  flush=True)
+        except Exception as e:
+            print(f"[dm] error: {e!r}", flush=True)
 
     async def on_chat(self, user: User, message: str) -> None:
         print(f"[chat] {user.username}: {message!r}", flush=True)
