@@ -87,6 +87,9 @@ SPAM_MAX_INTERVAL = 3600
 SPAM_DEFAULT_INTERVAL = 15
 TAKE_RETRY_DELAY = 0.6  # between "ببرم" teleport attempts
 TAKE_RATE_WAIT = 3.0  # teleport rate-limit cooldown before retry pass
+LOCK_TOL = 0.3  # locked player farther than this is returned
+LOCK_RETURN_THROTTLE = 0.5  # min seconds between return teleports
+LOCK_POLL_INTERVAL = 2.0  # backup roster check for locked players
 
 # Alireza's chosen self-dance cycle, in his exact order.
 SELF_DANCES = [
@@ -434,6 +437,9 @@ class PastiLBot(Bot):
         self._ai_hist: dict[str, list] = {}
         self._ai_sem = asyncio.Semaphore(3)
         self._lock_last: dict[str, float] = {}  # lock return throttle
+        self._lock_task: asyncio.Task | None = None
+        self._lock_inflight: set[str] = set()
+        self._lock_absent_logged: set[str] = set()
 
     # ---- place memory: one permanent spot per room ----
     def _load_state(self) -> dict:
@@ -588,6 +594,7 @@ class PastiLBot(Bot):
         if self._room().get("self_dance_on", True):
             self._start_dance()
         self._start_spam()
+        self._start_lock_watcher()
 
     async def _call(self, label: str, coro) -> bool:
         try:
@@ -772,7 +779,7 @@ class PastiLBot(Bot):
         # locked spot.
         if not self._is_self(user):
             self._lock_last.pop(user.id, None)
-            await self._enforce_lock(user, position)
+            await self._enforce_lock(user, position, source="join")
         if self._is_self(user) or already_here:
             return
         if time.time() - self._greeted.get(user.id, 0) < 30:
@@ -817,31 +824,138 @@ class PastiLBot(Bot):
             locked = self._room()["locked"] = {}
         return locked
 
+    def _lock_entry_for(self, user: User):
+        """(uid, spot) for a locked user, remapping a changed id.
+
+        Live, a locked player could walk freely: if the move-event
+        user id ever differs from the id saved at lock time (from
+        the roster), the old code silently found no lock and did
+        nothing. Match by username as a fallback and re-key.
+        """
+        locked = self._locked()
+        info = locked.get(user.id)
+        if isinstance(info, dict):
+            return user.id, _valid_spot(info)
+        for uid, info in list(locked.items()):
+            if isinstance(info, dict) and str(
+                    info.get("username", "")).lower() == \
+                    user.username.lower():
+                locked[user.id] = locked.pop(uid)
+                self._lock_last.pop(uid, None)
+                self._save()
+                print(f"[lock] id remap @{user.username}: {uid} -> "
+                      f"{user.id}", flush=True)
+                return user.id, _valid_spot(locked[user.id])
+        return None, None
+
     async def _enforce_lock(self, user: User,
-                            position: Location) -> None:
+                            position: Location,
+                            source: str = "move") -> bool:
         # Locked player moved away: teleport them back to the spot
-        # where they were locked. Throttled so move-event bursts and
-        # a refusing server cannot make the bot spam teleports.
-        if self._is_self(user) or not isinstance(position, Position):
-            return
-        spot = _valid_spot(self._locked().get(user.id))
-        if spot is None or self._dist(position, spot) <= ARRIVE_TOL:
-            return
+        # where they were locked. Called from move events AND from
+        # a periodic roster poll, because live the player walked
+        # freely - move events alone did not return them (they may
+        # not arrive, or arrive while a long handler blocks the
+        # SDK's sequential event queue). Every step is logged.
+        if self._is_self(user):
+            return False
+        uid, spot = self._lock_entry_for(user)
+        if uid is None:
+            return False
+        if spot is None:
+            print(f"[lock] @{user.username} locked but saved spot "
+                  f"invalid: {self._locked().get(uid)!r} "
+                  f"source={source}", flush=True)
+            return False
+        if not isinstance(position, Position):
+            print(f"[lock] @{user.username} location is not a floor "
+                  f"position: {position!r} source={source}",
+                  flush=True)
+            return False
+        dist = self._dist(position, spot)
+        print(f"[lock] check @{user.username} source={source} "
+              f"pos x={position.x} y={position.y} z={position.z} "
+              f"spot x={spot.x} y={spot.y} z={spot.z} "
+              f"dist={dist:.2f}", flush=True)
+        if dist <= LOCK_TOL:
+            return False
+        if uid in self._lock_inflight:
+            print(f"[lock] return of @{user.username} already in "
+                  f"flight, skipping source={source}", flush=True)
+            return False
         now = time.time()
-        if now - self._lock_last.get(user.id, 0) < 1.0:
-            return
-        self._lock_last[user.id] = now
+        wait = LOCK_RETURN_THROTTLE - (now - self._lock_last.get(uid, 0))
+        if wait > 0:
+            print(f"[lock] return of @{user.username} throttled "
+                  f"{wait:.2f}s source={source}", flush=True)
+            return False
+        self._lock_last[uid] = now
+        self._lock_inflight.add(uid)
         try:
             await asyncio.wait_for(
-                self.api.teleport_user(user.id, spot), timeout=15)
-            print(f"[lock] @{user.username} moved to "
-                  f"x={position.x} z={position.z}, returned to "
-                  f"x={spot.x} z={spot.z}", flush=True)
-        except Exception as e:
-            # e.g. bot not moderator: keep the lock, back off longer.
-            self._lock_last[user.id] = now + 4.0
-            print(f"[lock] return of @{user.username} refused: {e!r}",
+                self.api.teleport_user(uid, spot), timeout=15)
+            print(f"[lock] @{user.username} returned to "
+                  f"x={spot.x} z={spot.z} source={source} ok=True",
                   flush=True)
+            return True
+        except Exception as e:
+            # e.g. bot not moderator: keep the lock, back off a
+            # little, and log the exact server refusal.
+            self._lock_last[uid] = now + 1.0
+            print(f"[lock] return of @{user.username} refused "
+                  f"source={source}: {e!r}", flush=True)
+            return False
+        finally:
+            self._lock_inflight.discard(uid)
+
+    def _start_lock_watcher(self) -> None:
+        if self._lock_task and not self._lock_task.done():
+            return
+        self._lock_task = asyncio.create_task(self._lock_watch_loop())
+        print("[lock] watcher started", flush=True)
+
+    async def _lock_watch_loop(self) -> None:
+        # Backup enforcement: every LOCK_POLL_INTERVAL seconds,
+        # read fresh positions from the server and return any
+        # locked player who is away from their spot, even if no
+        # move event arrived for them.
+        try:
+            while True:
+                await asyncio.sleep(LOCK_POLL_INTERVAL)
+                locked = self._locked()
+                if not locked:
+                    continue
+                try:
+                    fresh = await asyncio.wait_for(
+                        self.api.list_room_users(), timeout=15)
+                except Exception as e:
+                    print(f"[lock] poll roster failed: {e!r}",
+                          flush=True)
+                    continue
+                present = set()
+                for entry in fresh:
+                    self._seen[entry.user.id] = (time.time(),
+                                                  entry.location)
+                    uid, spot = self._lock_entry_for(entry.user)
+                    if uid is None:
+                        continue
+                    present.add(uid)
+                    self._lock_absent_logged.discard(uid)
+                    await self._enforce_lock(entry.user,
+                                             entry.location,
+                                             source="poll")
+                for uid, info in list(self._locked().items()):
+                    if uid not in present and \
+                            uid not in self._lock_absent_logged:
+                        self._lock_absent_logged.add(uid)
+                        name = info.get("username", "?") \
+                            if isinstance(info, dict) else "?"
+                        print(f"[lock] poll: @{name} locked but not "
+                              f"in room roster", flush=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"[lock] watcher error: {e!r}", flush=True)
 
     async def on_user_move(self, user: User, position: Location) -> None:
         self._seen[user.id] = (time.time(), position)
@@ -1213,6 +1327,7 @@ class PastiLBot(Bot):
             print(f"[lock] @{label} locked by {user.username} at "
                   f"x={pos.x} y={pos.y} z={pos.z} already={already}",
                   flush=True)
+            self._start_lock_watcher()
             await self._call("lock", self.api.chat(
                 f"@{label} قفل شد 🔒" if not already
                 else f"@{label} از قبل قفله 🔒"))
