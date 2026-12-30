@@ -64,6 +64,15 @@ other private message.
 Feature 16: teleport a player to a point. Privileged roles can
 write "p1 @username" / "g1 @username" (up to 9) to teleport that
 player to the saved point.
+Feature 17: ban to a spot. "setban" (bot owner / room owner /
+room admins / bot admins) saves the caller's current spot as the
+room's ban spot. "بن @username" bans that player, teleports them
+to the ban spot at once, and saves them in the room's ban list;
+every time a banned player enters the room they are teleported
+to the ban spot immediately, before any welcome message.
+"حذف بن @username" unbans, "لیست بن" lists the banned players.
+The room owner and room moderators cannot be banned (the server
+protects them); the bot says so clearly.
 No other features. Token and room come ONLY from env. Never put a
 token here.
 
@@ -162,6 +171,10 @@ DM_FEATURES_TEXT = (
     "خاموش و روشن می‌کنه\n"
     "🔒 قفل کردن پلیر — با «قفل @username» اون پلیر قفل می‌شه و "
     "نمی‌تونه راه بره؛ با «حذف قفل @username» آزاد می‌شه\n"
+    "🚫 بن کردن پلیر — با setban نقطه بن رو تنظیم کن؛ با "
+    "«بن @username» اون پلیر بن می‌شه و می‌ره به نقطه بن و هر بار "
+    "وارد روم شد فوری همون‌جا تلپورت می‌شه؛ با «حذف بن @username» "
+    "از بن درمیاد و «لیست بن» بن‌شده‌ها رو نشون می‌ده\n"
     "📊 وضعیت — بنویس «وضعیت» تا بگم تو چه رومی‌ام و هوش مصنوعی، "
     "تلپورت و اسپم روشنن یا خاموش\n"
     "💌 دستورها توی پیوی — هر دستوری که توی روم کار می‌کنه، توی "
@@ -204,6 +217,10 @@ HELP_CHUNKS = [
     "🚶 ببرم @username — تو رو می‌برم پیش اون پلیر\n"
     "🔒 قفل @username — اون پلیر قفل می‌شه، نمی‌تونه راه بره\n"
     "🔓 حذف قفل @username — اون پلیر آزاد می‌شه\n"
+    "🚫 setban — تنظیم نقطه بن توی جای فعلیت\n"
+    "🚫 بن @username — اون پلیر بن می‌شه و هر بار وارد شد می‌ره "
+    "به نقطه بن\n"
+    "🚫 حذف بن @username / لیست بن — برداشتن بن و لیست بن‌شده‌ها\n"
     "📣 setspam متن / spam 15 / stopspam — اسپم",
     "📍 g1 تا g9 — تلپورت مخصوص مالک‌ها و ادمین‌ها\n"
     "📍 setp1 و setg1 — تنظیم نقطه p1 و g1 (تا ۹)\n"
@@ -259,12 +276,13 @@ def _is_command(message: str) -> bool:
                 "جوک", "لیست ادمین", "شبیه", "وضعیت", "help",
                 "هوش مصنوعی روشن", "هوش مصنوعی خاموش",
                 "خاموش تلپورت", "روشن تلپورت", "stopspam",
-                "setspam", "spam"):
+                "setspam", "spam", "لیست بن"):
         return True
-    if text.lower() in ("help", "stop"):
+    if text.lower() in ("help", "stop", "setban"):
         return True
     if text.startswith(("شبیه ", "بیارش ", "ببرم ", "ادمین ",
                         "حذف ادمین ", "قفل ", "حذف قفل ",
+                        "بن ", "حذف بن ",
                         "setspam ", "spam ")):
         return True
     if re.fullmatch(r"set[pg][1-9]", text.lower()):
@@ -533,6 +551,10 @@ class PastiLBot(Bot):
         self._lock_task: asyncio.Task | None = None
         self._lock_inflight: set[str] = set()
         self._lock_absent_logged: set[str] = set()
+        # Banned players already sent to the ban spot for this
+        # stay in the room, so a duplicate join event does not
+        # yank them again after they walked away.
+        self._ban_join_done: set[str] = set()
         # Feature 15: while a DM command runs, replies go to that
         # conversation instead of room chat; count them so silent
         # commands can still confirm in DM.
@@ -746,9 +768,11 @@ class PastiLBot(Bot):
                     "شبیه") or text.startswith("شبیه "):
             return self._is_owner(user)
         if text in ("خاموش تلپورت", "روشن تلپورت", "stopspam",
-                    "setspam", "spam") or \
+                    "setspam", "spam", "لیست بن") or \
+                text.lower() == "setban" or \
                 text.startswith(("بیارش ", "ببرم ", "قفل ",
-                                 "حذف قفل ", "setspam ", "spam ")) or \
+                                 "حذف قفل ", "بن ", "حذف بن ",
+                                 "setspam ", "spam ")) or \
                 re.fullmatch(r"set[pg][1-9]", text.lower()):
             return await self._is_privileged(user)
         target = re.fullmatch(r"([pg])[1-9](\s+@?\S+)?",
@@ -990,8 +1014,9 @@ class PastiLBot(Bot):
         # Seed roster silently: players already here get no welcome,
         # but do get a goodbye when they leave.
         try:
-            for entry in await asyncio.wait_for(
-                    self.api.list_room_users(), timeout=15):
+            entries = await asyncio.wait_for(
+                self.api.list_room_users(), timeout=15)
+            for entry in entries:
                 self._seen[entry.user.id] = (time.time(), entry.location)
                 if isinstance(entry.location, Position):
                     # Seed last floor spot too, so "ببرم" to a
@@ -999,6 +1024,12 @@ class PastiLBot(Bot):
                     # they were standing.
                     self._floor_seen[entry.user.id] = entry.location
                 self._remember_user(entry.user, save=False)
+            # A banned player already here when the bot (re)enters
+            # goes straight to the ban spot, before anything else.
+            for entry in entries:
+                if not self._is_self(entry.user):
+                    await self._enforce_ban(entry.user,
+                                            source="start")
             self._save()
         except Exception as e:
             print(f"[welcome] roster seed failed: {e!r}", flush=True)
@@ -1033,16 +1064,26 @@ class PastiLBot(Bot):
             user.username.lower() == BOT_USERNAME.lower()
 
     async def on_user_join(self, user: User, position: Location) -> None:
-        self._remember_user(user)
         already_here = user.id in self._seen
         self._seen[user.id] = (time.time(), position)
         if isinstance(position, Position):
             self._floor_seen[user.id] = position
-        # A locked player who rejoins goes straight back to the
-        # locked spot.
         if not self._is_self(user):
+            # Fastest path for a banned player: teleport to the
+            # ban spot FIRST, before remembering/saving the user,
+            # before the lock check and before any welcome. Not
+            # even a welcome message may go out before it.
+            if await self._enforce_ban(user, source="join",
+                                       already_here=already_here):
+                self._remember_user(user)
+                return
+            self._remember_user(user)
+            # A locked player who rejoins goes straight back to
+            # the locked spot.
             self._lock_last.pop(user.id, None)
             await self._enforce_lock(user, position, source="join")
+        else:
+            self._remember_user(user)
         if self._is_self(user) or already_here:
             return
         if time.time() - self._greeted.get(user.id, 0) < 30:
@@ -1066,6 +1107,8 @@ class PastiLBot(Bot):
 
     async def on_user_leave(self, user: User) -> None:
         was_here = self._seen.pop(user.id, None) is not None
+        # Next entry is a fresh entry: ban teleport applies again.
+        self._ban_join_done.discard(user.id)
         if self._is_self(user):
             return
         if time.time() - self._farewelled.get(user.id, 0) < 30:
@@ -1079,6 +1122,98 @@ class PastiLBot(Bot):
         text = f"خداحافظ @{user.username} 👋 امیدوارم بازم ببینمت ❤️"
         ok = await self._call("goodbye", self.api.chat(text))
         print(f"[goodbye] {user.username} ok={ok}", flush=True)
+
+    # ---- feature 17: ban to a spot (بن) ----
+    def _banned(self) -> dict:
+        banned = self._room().setdefault("banned", {})
+        if not isinstance(banned, dict):
+            banned = self._room()["banned"] = {}
+        return banned
+
+    def _ban_spot(self) -> Position | None:
+        return _valid_spot(self._room().get("ban_spot"))
+
+    def _ban_entry_for(self, user: User):
+        """Saved ban uid for this player, remapping a changed id
+        by username (same lesson as the lock id remap). The remap
+        is NOT saved here: on the join fast path the teleport
+        goes out before any disk write."""
+        banned = self._banned()
+        if isinstance(banned.get(user.id), dict):
+            return user.id
+        for uid, info in list(banned.items()):
+            if isinstance(info, dict) and str(
+                    info.get("username", "")).lower() == \
+                    user.username.lower():
+                banned[user.id] = banned.pop(uid)
+                self._ban_join_done.discard(uid)
+                print(f"[ban] id remap @{user.username}: {uid} -> "
+                      f"{user.id}", flush=True)
+                return user.id
+        return None
+
+    async def _teleport_to_ban_spot(self, uid: str):
+        """(ok, error): exact ban spot first, then spots beside
+        it and floor height, with NO sleep between attempts, so
+        a banned player entering the room is moved as fast as
+        the server allows. Rights/disconnect/rate-limit refusals
+        stop at once; another spot cannot fix them."""
+        dest = self._ban_spot()
+        if dest is None:
+            return False, None
+        offsets = [(0.0, 0.0), (0.8, 0.0), (-0.8, 0.0),
+                   (0.0, 0.8), (0.0, -0.8), (1.2, 1.2),
+                   (-1.2, 1.2), (1.2, -1.2), (-1.2, -1.2)]
+        heights = [dest.y]
+        if dest.y != 0.0:
+            heights.append(0.0)
+        last_error = None
+        for y in heights:
+            for dx, dz in offsets:
+                spot = Position(dest.x + dx, y, dest.z + dz,
+                                dest.facing)
+                try:
+                    await asyncio.wait_for(
+                        self.api.teleport_user(uid, spot), timeout=15)
+                    return True, None
+                except Exception as e:
+                    last_error = e
+                    print(f"[ban] teleport of {uid} to x={spot.x} "
+                          f"y={spot.y} z={spot.z} refused: "
+                          f"{type(e).__name__}: {e} ({e!r})",
+                          flush=True)
+                    if _teleport_stop_error(e):
+                        return False, e
+        return False, last_error
+
+    async def _enforce_ban(self, user: User, source: str = "join",
+                           already_here: bool = False) -> bool:
+        """True when the player is banned (handled: no welcome).
+        Teleports them to the ban spot immediately; a duplicate
+        join event during the same stay does not yank them again
+        after they walked away from the spot."""
+        if self._is_self(user):
+            return False
+        uid = self._ban_entry_for(user)
+        if uid is None:
+            return False
+        if already_here and uid in self._ban_join_done:
+            print(f"[ban] @{user.username} duplicate join, "
+                  f"already sent to ban spot this stay",
+                  flush=True)
+            return True
+        if self._ban_spot() is None:
+            print(f"[ban] @{user.username} banned but no ban "
+                  f"spot set (setban) source={source}", flush=True)
+            return True
+        ok, error = await self._teleport_to_ban_spot(uid)
+        print(f"[ban] @{user.username} entry source={source} "
+              f"teleported to ban spot ok={ok} error={error!r}",
+              flush=True)
+        if ok:
+            self._ban_join_done.add(uid)
+            self._save()  # persist a possible id remap
+        return True
 
     # ---- feature 13: lock (قفل), like Highrise lok ----
     def _locked(self) -> dict:
@@ -1373,6 +1508,11 @@ class PastiLBot(Bot):
                             for v in locked.values()
                             if isinstance(v, dict)] \
                 if isinstance(locked, dict) else []
+            banned = room.get("banned") or {}
+            banned_names = [str(v.get("username", "?"))
+                            for v in banned.values()
+                            if isinstance(v, dict)] \
+                if isinstance(banned, dict) else []
             admins = [str(a) for a in self._state.get("admins", [])]
             spam_line = on_off(room.get("spam_on"))
             if room.get("spam_on"):
@@ -1391,6 +1531,8 @@ class PastiLBot(Bot):
                 f"{'، '.join(points_set) if points_set else 'هیچ‌کدام'}\n"
                 f"🔒 پلیرهای قفل‌شده: "
                 f"{'، '.join('@' + n for n in locked_names) if locked_names else 'هیچ‌کس'}\n"
+                f"🚫 پلیرهای بن‌شده: "
+                f"{'، '.join('@' + n for n in banned_names) if banned_names else 'هیچ‌کس'}\n"
                 f"🛡️ ادمین‌های ربات: "
                 f"{'، '.join('@' + a for a in admins) if admins else 'هیچ‌کس'}")
             ok = await self._call("status", self._reply_coro(reply))
@@ -1635,8 +1777,10 @@ class PastiLBot(Bot):
                            "هوش مصنوعی روشن", "هوش مصنوعی خاموش")
                 or q_text.startswith(("شبیه ", "بیارش ", "ببرم ",
                                       "ادمین ", "حذف ادمین ",
-                                      "قفل ", "حذف قفل "))
-                or cmd in ("setspam", "spam", "stopspam"))
+                                      "قفل ", "حذف قفل ",
+                                      "بن ", "حذف بن "))
+                or q_text in ("لیست بن",)
+                or cmd in ("setspam", "spam", "stopspam", "setban"))
             if question and not known:
                 if not self._room().get("ai_on"):
                     print(f"[ai] question while off from "
@@ -1666,6 +1810,173 @@ class PastiLBot(Bot):
                 print(f"[ai] answer for {user.username} ok={ok}: "
                       f"{ans!r}", flush=True)
                 return
+        # Feature 17: ban to a spot (privileged roles).
+        # "setban" saves the caller's current spot as the ban
+        # spot; "بن @username" bans + teleports at once (and on
+        # every later entry, see _enforce_ban); "حذف بن @username"
+        # unbans; "لیست بن" lists the banned players.
+        ban_text = text.replace("‌", " ")
+        if ban_text.lower() == "setban" or ban_text == "لیست بن" \
+                or ban_text.startswith(("بن ", "حذف بن ")):
+            if not await self._is_privileged(user):
+                print(f"[ban] '{ban_text}' denied for "
+                      f"{user.username}", flush=True)
+                return
+            if ban_text == "لیست بن":
+                names = [str(v.get("username", "?"))
+                         for v in self._banned().values()
+                         if isinstance(v, dict)]
+                reply = ("🚫 بن‌شده‌ها: " + "، ".join(
+                    f"@{n}" for n in names)) if names \
+                    else "🚫 کسی بن نیست"
+                ok = await self._call("ban", self._reply_coro(reply))
+                print(f"[ban] list by {user.username} ok={ok}: "
+                      f"{names!r}", flush=True)
+                return
+            if ban_text.lower() == "setban":
+                pos = None
+                try:
+                    fresh = await asyncio.wait_for(
+                        self.api.list_room_users(), timeout=15)
+                    for entry in fresh:
+                        self._seen[entry.user.id] = (time.time(),
+                                                      entry.location)
+                        if entry.user.id == user.id and \
+                                isinstance(entry.location, Position):
+                            pos = entry.location
+                except Exception as e:
+                    print(f"[ban] setban roster failed: {e!r}",
+                          flush=True)
+                if pos is None:
+                    seen = self._seen.get(user.id)
+                    if seen and isinstance(seen[1], Position):
+                        pos = seen[1]
+                if pos is None:
+                    pos = self._floor_seen.get(user.id)
+                if pos is None:
+                    await self._call("ban", self._reply_coro(
+                        "نشد نقطه بن رو تنظیم کنم 😕 وقتی تو روم "
+                        "وایسادی دوباره setban بزن"))
+                    return
+                self._room()["ban_spot"] = {
+                    "x": pos.x, "y": pos.y, "z": pos.z,
+                    "facing": pos.facing}
+                self._save()
+                print(f"[ban] ban spot set by {user.username} at "
+                      f"x={pos.x} y={pos.y} z={pos.z}", flush=True)
+                await self._call("ban", self._reply_coro(
+                    "نقطه بن تنظیم شد 🚫"))
+                return
+            unban = ban_text.startswith("حذف بن ")
+            verb = "حذف بن" if unban else "بن"
+            target_name = ban_text[len(verb):].strip() \
+                .lstrip("@").strip()
+            if not target_name:
+                return
+            banned = self._banned()
+            if unban:
+                hit = next((uid for uid, info in banned.items()
+                            if isinstance(info, dict) and
+                            str(info.get("username", "")).lower()
+                            == target_name.lower()), None)
+                if hit is None:
+                    await self._call("ban", self._reply_coro(
+                        f"@{target_name} بن نیست 😕"))
+                    print(f"[ban] unban @{target_name} by "
+                          f"{user.username}: not banned", flush=True)
+                    return
+                label = banned[hit].get("username", target_name)
+                del banned[hit]
+                self._ban_join_done.discard(hit)
+                self._save()
+                print(f"[ban] @{label} unbanned by {user.username}",
+                      flush=True)
+                await self._call("ban", self._reply_coro(
+                    f"@{label} از بن دراومد ✅"))
+                return
+            if self._ban_spot() is None:
+                await self._call("ban", self._reply_coro(
+                    "اول نقطه بن رو تنظیم کن 😕 برو جای دلخواه "
+                    "وایسا و بنویس setban"))
+                print(f"[ban] ban @{target_name} by "
+                      f"{user.username}: no ban spot set",
+                      flush=True)
+                return
+            target_entry = None
+            try:
+                fresh = await asyncio.wait_for(
+                    self.api.list_room_users(), timeout=15)
+                for entry in fresh:
+                    self._seen[entry.user.id] = (time.time(),
+                                                  entry.location)
+                    if entry.user.username.lower() == \
+                            target_name.lower():
+                        target_entry = entry
+            except Exception as e:
+                print(f"[ban] roster failed: {e!r}", flush=True)
+            if target_entry is None:
+                found = self.room.find(target_name)
+                if found is not None:
+                    target_entry = found
+            if target_entry is None:
+                print(f"[ban] @{target_name} not in room", flush=True)
+                await self._call("ban", self._reply_coro(
+                    f"@{target_name} تو روم نیست، نشد 😕"))
+                return
+            label = target_entry.user.username
+            if self._is_self(target_entry.user):
+                await self._call("ban", self._reply_coro(
+                    "خودمو نمی‌تونم بن کنم 😕"))
+                return
+            if self._is_room_owner(target_entry.user):
+                print(f"[ban] room owner @{label} cannot be banned",
+                      flush=True)
+                await self._call("ban", self._reply_coro(
+                    "مالک روم رو نمی‌تونم بن کنم 😕 سرور اجازه نمی‌ده"))
+                return
+            # Room moderators/admins are protected the same way:
+            # only the room owner may restrict a moderator, so the
+            # ban teleport would always be refused. If the check
+            # itself fails, ban as below and report the refusal.
+            try:
+                priv = await asyncio.wait_for(
+                    self.api.privileges(target_entry.user.id),
+                    timeout=15)
+            except Exception as e:
+                priv = None
+                print(f"[ban] privileges check for @{label} "
+                      f"failed: {e!r}", flush=True)
+            if priv is not None and getattr(priv, "moderator", None):
+                print(f"[ban] room moderator @{label} cannot be "
+                      f"banned", flush=True)
+                await self._call("ban", self._reply_coro(
+                    f"@{label} مدیر رومه، نمی‌تونم بنش کنم 😕 "
+                    f"سرور فقط به مالک روم اجازه می‌ده مدیر رو "
+                    f"محدود کنه"))
+                return
+            already = target_entry.user.id in banned
+            banned[target_entry.user.id] = {"username": label}
+            self._save()
+            ok, error = await self._teleport_to_ban_spot(
+                target_entry.user.id)
+            if ok:
+                self._ban_join_done.add(target_entry.user.id)
+            print(f"[ban] @{label} banned by {user.username} "
+                  f"already={already} teleported ok={ok} "
+                  f"error={error!r}", flush=True)
+            if ok:
+                reply = (f"@{label} از قبل بنه 🚫" if already
+                         else f"@{label} بن شد 🚫")
+            elif error is not None:
+                reply = (f"@{label} بن شد ولی نشد الان ببرمش به "
+                         f"نقطه بن 😕 " + self._teleport_fail_message(
+                             error, target_entry.user, label,
+                             point_name="ban", moved_label=label))
+            else:
+                reply = (f"@{label} بن شد ولی نشد الان ببرمش به "
+                         f"نقطه بن 😕 یه بار دیگه بن بزن")
+            await self._call("ban", self._reply_coro(reply))
+            return
         # Feature 13: lock/unlock a player (privileged roles).
         # "قفل @username" locks them where they stand; every move
         # away teleports them back (see _enforce_lock).
