@@ -10,7 +10,8 @@ after restart once the bot is back at its spot. "stop"/"استاپ" stops.
 Feature 3: DM menu. In private messages ONLY, any text gets
 Alireza's exact menu; "1"/"۱"/"قابلیت های ربات" lists features,
 "2"/"۲"/"قیمت رنت" gives rent prices, "3"/"۳"/"صاحب ربات کیه"
-names the owner. Numbers in room chat do nothing.
+names the owner, "4"/"۴"/"راهنمای دستورات ربات" sends Alireza's
+exact command guide. Numbers in room chat do nothing.
 Feature 4: spam. "setspam <text>" sets the room spam text,
 "spam [seconds]" starts it, "stopspam" stops it (bot owner / room
 owner / room admins / bot admins). Text, on/off and interval are
@@ -59,7 +60,7 @@ AI on/off, teleport on/off, spam on/off and other short useful
 info (dance, points set, locked players, bot admins, owner).
 Feature 15: commands in DM. Every room command also works when
 sent to the bot in private messages, with the same access level;
-replies go to the DM. The exact 1/2/3 DM menu stays for every
+replies go to the DM. The exact 1/2/3/4 DM menu stays for every
 other private message.
 Feature 16: teleport a player to a point. Privileged roles can
 write "p1 @username" / "g1 @username" (up to 9) to teleport that
@@ -146,6 +147,7 @@ DM_MENU_TEXT = (
     "1 قابلیت های ربات چیه؟ 🔱\n"
     "2 قیمت رنت چنده؟ 💲\n"
     "3 صاحب ربات کیه؟ 💡\n"
+    "4 راهنمای دستورات ربات 📖\n"
     "\n"
     "برای رنت به @CJ.AZ.1 پیام بده ❤️"
 )
@@ -155,7 +157,8 @@ DM_FEATURES_TEXT = (
     "🧠 حافظه جا — با دستور «ربات بیا» میام پیشت و جام رو برای همون "
     "روم ذخیره می‌کنم\n"
     "🕺 دنس بعدی — ۸ تا دنس دارم و با «دنس بعدی» عوض می‌شن\n"
-    "💌 منوی پیوی — همین منویی که الان داری می‌بینی\n"
+    "💌 منوی پیوی — همین منویی که الان داری می‌بینی؛ گزینه ۴ "
+    "راهنمای دستورات رباته 📖\n"
     "📣 اسپم — با setspam متن رو عوض کن، با spam 15 شروع کن، "
     "با stopspam متوقفش کن\n"
     "👋 خوش‌آمدگویی و خداحافظی — وقتی وارد روم می‌شی بهت خوش‌آمد "
@@ -206,6 +209,35 @@ DM_OWNER_TEXT = (
     "\n"
     "میتونی منو رنت کنی از @CJ.AZ.1 😍"
 )
+DM_COMMANDS_TEXT = (
+    "ربات بیا . ربات جاش عوض میشه\n"
+    "شبیه @username . اسکینش شبیه میشه \n"
+    "دنس بعدی . دنس ربات عوض میشه \n"
+    "\n"
+    "بیارش @username . پلیر رو میاره پیشت \n"
+    "قفل @username . پلیر رو قفل میکنه نتونه راه بره\n"
+    "حذف قفل @username . پلیر رو آزاد میکنه راه بره\n"
+    "\n"
+    "g1 تا g9 . موقعیت های تنطیم شده برای تلپورت \n"
+    "p1 @username تا p9 @username\n"
+    "g1 @username تا g9 @username\n"
+    "setp1 تا setp9\n"
+    "setg1 تا setg9\n"
+    "خاموش تلپورت\n"
+    "روشن تلپورت\n"
+    "setspam . متن اسپم رو عوض میکنه\n"
+    "spam 15 . شروع فرستادن اسپم هر ۱۵ ثانیه یکبار\n"
+    "stopspam . اسپم متوقف میشه \n"
+    "\n"
+    "هوش مصنوعی روشن\n"
+    "هوش مصنوعی خاموش\n"
+    "اول پیامت ! رو بزار میتونی با هوش مصنوعی ربات چت کنی اگر هوش مصنوعی روشن باشه \n"
+    "\n"
+    "وضعیت . بهت نشون میده چی فعاله و چی فعال نیست\n"
+    "\n"
+    "تاس . بین ۱ تا ۶ تاس میندازه \n"
+    "جوک . بهت جوک میگه"
+)
 
 
 # Feature 11: in-room help, short chunks (room chat length limits).
@@ -218,7 +250,8 @@ HELP_CHUNKS = [
     "💌 همه دستورها توی پیوی ربات هم کار می‌کنن",
     "🛡️ لیست ادمین — لیست ادمین‌های ربات\n"
     "📊 وضعیت — وضعیت ربات و روم رو می‌گم\n"
-    "💌 پیوی ربات — منوی قیمت رنت و قابلیت‌ها",
+    "💌 پیوی ربات — منوی قابلیت‌ها، قیمت رنت، صاحب ربات و "
+    "راهنمای دستورات (گزینه ۴) 📖",
     "— مالک‌ها و ادمین‌ها —\n"
     "🧠 ربات بیا — میام پیشت و جام رو ذخیره می‌کنم\n"
     "🕺 دنس بعدی — دنسم عوض می‌شه، ۸ تا دنس دارم (stop = توقف)\n"
@@ -261,6 +294,8 @@ def _dm_reply(text: str) -> str:
         return DM_PRICE_TEXT
     if key in ("3", "۳", "صاحبرباتکیه", "صاحبربات"):
         return DM_OWNER_TEXT
+    if key in ("4", "۴", "راهنمایدستوراتربات"):
+        return DM_COMMANDS_TEXT
     return DM_MENU_TEXT
 
 
@@ -278,7 +313,7 @@ def _command_text(message: str) -> str:
 def _is_command(message: str) -> bool:
     """True when a DM text is a known room command (feature 15).
 
-    Anything else in DM keeps Alireza's exact 1/2/3 menu.
+    Anything else in DM keeps Alireza's exact 1/2/3/4 menu.
     """
     raw = (message or "").strip()
     text = _command_text(message)
@@ -1441,7 +1476,7 @@ class PastiLBot(Bot):
             if msg_id:
                 self._dm_handled[conversation_id] = msg_id
             # Feature 15: a known room command runs in DM with the
-            # same access level; the exact 1/2/3 menu options and
+            # same access level; the exact 1/2/3/4 menu options and
             # every other private message keep the menu reply.
             menu_reply = _dm_reply(text)
             if menu_reply is DM_MENU_TEXT and _is_command(text):
