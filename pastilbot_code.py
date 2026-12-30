@@ -45,7 +45,9 @@ admins / bot admins only. "setp1".."setp9" / "setg1".."setg9"
 (privileged only) save the caller's current spot. "خاموش تلپورت"
 disables p/g teleport, "روشن تلپورت" enables it (privileged
 only). Points and on/off are saved per room. The server refuses
-teleporting the room owner; the bot says so clearly.
+teleporting the room owner AND room moderators/admins (only the
+room owner may restrict a moderator; ordinary players are fine);
+the bot says so clearly instead of retrying every spot.
 Feature 13: lock like Highrise lok. "قفل @username" (bot owner /
 room owner / room admins / bot admins) locks that player in place:
 whenever they move away, the bot teleports them back to the spot
@@ -292,10 +294,31 @@ def _valid_spot(spot) -> Position | None:
     return Position(x, y, z, facing)
 
 
+def _is_restrict_moderator_error(error: Exception) -> bool:
+    """Server: "Only the room owner can restrict a room moderator".
+
+    Live 2026-12-30, proven by comparison in the same room: the
+    bot IS a room moderator and "بیارش @Mohammad_11" (ordinary
+    player) worked, but "p1" moving Alireza himself was refused
+    with exactly this error - he is a room ADMIN there, not the
+    owner. Teleporting counts as restricting, so a moderator bot
+    may move ordinary players only; room moderators (and the
+    owner) are protected from everyone except the room owner.
+    The bot is never the room owner and bots cannot change room
+    privileges (SDK set_privileges always refused), so there is
+    no server-side workaround; another destination cannot help.
+    """
+    text = f"{type(error).__name__}: {error}".lower()
+    return "restrict a room moderator" in text or \
+        "only the room owner can restrict" in text
+
+
 def _teleport_stop_error(error: Exception) -> bool:
     """True when another destination spot cannot fix the refusal:
-    rights (room owner protected / bot not moderator), the moved
-    player gone, a dropped connection, or a rate limit."""
+    rights (room owner/moderator protected / bot not moderator),
+    the moved player gone, a dropped connection, or a rate limit."""
+    if _is_restrict_moderator_error(error):
+        return True
     text = f"{type(error).__name__}: {error}".lower()
     return any(word in text for word in (
         "moderator rights", "not a moderator", "no permission",
@@ -602,7 +625,8 @@ class PastiLBot(Bot):
                                moved_user: User,
                                target_label: str,
                                bring: bool = False,
-                               point_name: str = "") -> str:
+                               point_name: str = "",
+                               moved_label: str = "") -> str:
         """Clear Persian reason for a refused teleport.
 
         Live 2026-12-30: Alireza was a room ADMIN (not the room
@@ -619,6 +643,19 @@ class PastiLBot(Bot):
         the [teleport] log line.
         """
         text = f"{type(error).__name__}: {error}".lower()
+        if _is_restrict_moderator_error(error):
+            # Moved player is a room moderator/admin (live: Alireza
+            # himself, room admin, "p1"): only the room owner may
+            # restrict/move a moderator, and the bot is only a
+            # moderator. Ordinary players teleport fine ("بیارش"
+            # worked in the same room), so say exactly that.
+            if self._is_room_owner(moved_user):
+                return ("مالک روم رو نمی‌تونم تلپورت کنم 😕 "
+                        "سرور اجازه نمی‌ده")
+            return (f"@{moved_label or target_label} مدیر رومه، "
+                    f"سرور نمی‌ذاره تلپورتش کنم 😕 فقط مالک روم "
+                    f"می‌تونه مدیر رو جابه‌جا کنه؛ پلیرهای عادی "
+                    f"رو می‌تونم")
         if "moderator rights" in text or "not a moderator" in text \
                 or "no permission" in text or "forbidden" in text:
             if self._is_room_owner(moved_user):
@@ -1123,8 +1160,12 @@ class PastiLBot(Bot):
             return True
         except Exception as e:
             # e.g. bot not moderator: keep the lock, back off a
-            # little, and log the exact server refusal.
-            self._lock_last[uid] = now + 1.0
+            # little, and log the exact server refusal. A locked
+            # room moderator can never be returned (only the room
+            # owner may restrict a moderator), so back off long
+            # instead of spamming the same refusal every poll.
+            self._lock_last[uid] = now + (
+                300.0 if _is_restrict_moderator_error(e) else 1.0)
             print(f"[lock] return of @{user.username} refused "
                   f"source={source}: {e!r}", flush=True)
             return False
@@ -1694,6 +1735,28 @@ class PastiLBot(Bot):
                 await self._call("lock", self._reply_coro(
                     "مالک روم رو نمی‌تونم قفل کنم 😕 سرور اجازه نمی‌ده"))
                 return
+            # Same protection for room moderators/admins: only the
+            # room owner may restrict a moderator, so the return
+            # teleport would always be refused and the lock could
+            # never hold. Check privileges first; if that check
+            # itself fails, lock as before (enforcement backs off
+            # long on the restrict refusal).
+            try:
+                priv = await asyncio.wait_for(
+                    self.api.privileges(target_entry.user.id),
+                    timeout=15)
+            except Exception as e:
+                priv = None
+                print(f"[lock] privileges check for @{label} "
+                      f"failed: {e!r}", flush=True)
+            if priv is not None and getattr(priv, "moderator", None):
+                print(f"[lock] room moderator @{label} cannot be "
+                      f"locked", flush=True)
+                await self._call("lock", self._reply_coro(
+                    f"@{label} مدیر رومه، نمی‌تونم قفلش کنم 😕 "
+                    f"سرور فقط به مالک روم اجازه می‌ده مدیر رو "
+                    f"محدود کنه"))
+                return
             pos = target_entry.location \
                 if isinstance(target_entry.location, Position) else None
             if pos is None:
@@ -2118,10 +2181,12 @@ class PastiLBot(Bot):
                                   f"z={dest.z} refused: "
                                   f"{type(e).__name__}: {e} ({e!r})",
                                   flush=True)
-                            if "moderator rights" in str(e).lower():
-                                # Rights refusal: caller is the
-                                # room owner (protected) OR the bot
-                                # is not moderator of this room.
+                            if "moderator rights" in str(e).lower() \
+                                    or _is_restrict_moderator_error(e):
+                                # Rights refusal: caller is the room
+                                # owner or a room moderator/admin
+                                # (both protected), OR the bot is
+                                # not moderator of this room.
                                 # Other spots cannot fix either;
                                 # say which one it is clearly; the
                                 # bot does NOT walk anywhere
@@ -2129,7 +2194,8 @@ class PastiLBot(Bot):
                                 await self._call(
                                     "teleport", self._reply_coro(
                                         self._teleport_fail_message(
-                                            e, user, target_label)))
+                                            e, user, target_label,
+                                            moved_label=user.username)))
                                 print(f"[teleport] 'ببرم @{target_label}'"
                                       f" rights refusal, bot stays",
                                       flush=True)
@@ -2167,7 +2233,8 @@ class PastiLBot(Bot):
                   f"ack_not_arrived={ack_not_arrived}", flush=True)
             if last_error is not None:
                 reply = self._teleport_fail_message(
-                    last_error, user, target_label)
+                    last_error, user, target_label,
+                    moved_label=user.username)
             elif ack_not_arrived:
                 reply = ("سرور قبول کرد ولی جابه‌جا نشدی 😕 "
                          "یه بار دیگه بزن")
