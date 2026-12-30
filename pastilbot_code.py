@@ -292,6 +292,20 @@ def _valid_spot(spot) -> Position | None:
     return Position(x, y, z, facing)
 
 
+def _teleport_stop_error(error: Exception) -> bool:
+    """True when another destination spot cannot fix the refusal:
+    rights (room owner protected / bot not moderator), the moved
+    player gone, a dropped connection, or a rate limit."""
+    text = f"{type(error).__name__}: {error}".lower()
+    return any(word in text for word in (
+        "moderator rights", "not a moderator", "no permission",
+        "forbidden", "not in this room", "not in the room",
+        "no such user", "user not found", "timeout",
+        "notconnected", "not connected", "connection",
+        "disconnected", "name resolution", "молчит",
+        "не подключ", "rate", "too many", "лимит"))
+
+
 
 # ---- feature 10: AI chat, same method as the Highrise bot ----
 # Many free, keyless, OpenAI-compatible hosts RACE in two staggered
@@ -587,7 +601,8 @@ class PastiLBot(Bot):
     def _teleport_fail_message(self, error: Exception,
                                moved_user: User,
                                target_label: str,
-                               bring: bool = False) -> str:
+                               bring: bool = False,
+                               point_name: str = "") -> str:
         """Clear Persian reason for a refused teleport.
 
         Live 2026-12-30: Alireza was a room ADMIN (not the room
@@ -626,10 +641,19 @@ class PastiLBot(Bot):
         if "occupied" in text or "blocked" in text \
                 or "invalid" in text or "unreachable" in text \
                 or "destination" in text:
+            if point_name:
+                return (f"جای نقطه {point_name} بسته‌ست 😕 "
+                        f"یه جای خلوت‌تر وایسا و با set{point_name} "
+                        f"دوباره تنظیمش کن")
             if bring:
                 return "جای کنارت بسته‌ست 😕 یه جای دیگه وایسا دوباره بزن"
             return (f"جای کنار @{target_label} بسته‌ست 😕 "
                     f"بهش بگو یه قدم جابه‌جا بشه")
+        if point_name:
+            return (f"سرور تلپورت به نقطه {point_name} رو قبول "
+                    f"نکرد 😕 یه بار دیگه بزن؛ اگه باز نشد، "
+                    f"نقطه رو با set{point_name} یه جای دیگه "
+                    f"تنظیم کن")
         return "سرور تلپورت رو قبول نکرد 😕 یه بار دیگه بزن"
 
     # ---- feature 15: commands in DM ----
@@ -1453,22 +1477,101 @@ class PastiLBot(Bot):
                     await self._call("points", self._reply_coro(
                         "منو نمی‌تونم تلپورت کنم، بنویس «ربات بیا» 😕"))
                     return
-            try:
-                await asyncio.wait_for(
-                    self.api.teleport_user(move_user.id, dest),
-                    timeout=15)
-            except Exception as e:
-                print(f"[points] {name} teleport of "
-                      f"{move_label} refused: {e!r}", flush=True)
-                if "moderator rights" in str(e).lower():
-                    # Moved player is the room owner -> protected;
-                    # anyone else -> the bot is not moderator here.
+            # Live 2026-12-30: setp1 said the point was set, then
+            # "p1" only said "نشد ببرمت به نقطه p1" although
+            # Alireza was a room admin (not owner) and the bot IS
+            # a room moderator. One exact attempt is not enough:
+            # the exact spot can be occupied (he was standing on
+            # it), blocked, or at a height the server refuses.
+            # Like "ببرم", try the exact point first, then spots
+            # beside it, then floor height; log the server's
+            # exact error per attempt. Rights / disconnect /
+            # rate-limit refusals cannot be fixed by another
+            # spot, so stop and say which one it is clearly.
+            print(f"[points] {name} teleport of {move_label} by "
+                  f"{user.username} caller_room_owner="
+                  f"{self._is_room_owner(user)} moved_room_owner="
+                  f"{self._is_room_owner(move_user)} dest "
+                  f"x={dest.x} y={dest.y} z={dest.z} "
+                  f"facing={dest.facing}", flush=True)
+            offsets = [(0.0, 0.0), (0.8, 0.0), (-0.8, 0.0),
+                       (0.0, 0.8), (0.0, -0.8), (1.2, 1.2),
+                       (-1.2, 1.2), (1.2, -1.2), (-1.2, -1.2)]
+            heights = [dest.y]
+            if dest.y != 0.0:
+                heights.append(0.0)
+            last_error = None
+            ack_not_arrived = False
+            arrived_ok = False
+            attempt = 0
+            for y in heights:
+                if arrived_ok or last_error is not None and \
+                        _teleport_stop_error(last_error):
+                    break
+                for dx, dz in offsets:
+                    attempt += 1
+                    spot = Position(dest.x + dx, y, dest.z + dz,
+                                    dest.facing)
+                    try:
+                        await asyncio.wait_for(
+                            self.api.teleport_user(move_user.id,
+                                                   spot),
+                            timeout=15)
+                    except Exception as e:
+                        last_error = e
+                        print(f"[points] {name} attempt={attempt} "
+                              f"dest x={spot.x} y={spot.y} "
+                              f"z={spot.z} refused: "
+                              f"{type(e).__name__}: {e} ({e!r})",
+                              flush=True)
+                        if _teleport_stop_error(e):
+                            break
+                        await asyncio.sleep(TAKE_RETRY_DELAY)
+                        continue
+                    # Ack is not arrival: verify moved position.
+                    arrived = None
+                    try:
+                        fresh = await asyncio.wait_for(
+                            self.api.list_room_users(), timeout=15)
+                        for entry in fresh:
+                            self._seen[entry.user.id] = (
+                                time.time(), entry.location)
+                            if entry.user.id == move_user.id and \
+                                    isinstance(entry.location,
+                                               Position):
+                                arrived = entry.location
+                    except Exception as e:
+                        print(f"[points] {name} verify failed: "
+                              f"{e!r}", flush=True)
+                    print(f"[points] {name} attempt={attempt} dest "
+                          f"x={spot.x} y={spot.y} z={spot.z} ack, "
+                          f"{move_label} now={arrived!r}",
+                          flush=True)
+                    if arrived is None or \
+                            self._dist(arrived, dest) <= 2.0:
+                        arrived_ok = True
+                        break
+                    ack_not_arrived = True
+                    await asyncio.sleep(TAKE_RETRY_DELAY)
+            if not arrived_ok:
+                print(f"[points] {name} teleport of {move_label} "
+                      f"all attempts failed "
+                      f"last_error={last_error!r} "
+                      f"ack_not_arrived={ack_not_arrived}",
+                      flush=True)
+                if last_error is not None:
                     reply = self._teleport_fail_message(
-                        e, move_user, move_label)
-                elif target_name:
-                    reply = f"نشد @{move_label} رو ببرم به نقطه {name} 😕"
+                        last_error, move_user, move_label,
+                        point_name=name)
+                elif ack_not_arrived:
+                    reply = (f"سرور قبول کرد ولی به نقطه {name} "
+                             f"جابه‌جا نشدی 😕 یه بار دیگه بزن؛ "
+                             f"اگه باز نشد، نقطه رو با set{name} "
+                             f"یه جای دیگه تنظیم کن")
                 else:
-                    reply = f"نشد ببرمت به نقطه {name} 😕"
+                    reply = (f"نشد ببرمت به نقطه {name} 😕 "
+                             f"نقطه رو با set{name} یه جای دیگه "
+                             f"تنظیم کن")
                 await self._call("points", self._reply_coro(reply))
                 return
             print(f"[points] {move_label} teleported to {name} "
