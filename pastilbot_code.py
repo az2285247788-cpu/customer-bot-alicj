@@ -66,14 +66,20 @@ write "p1 @username" / "g1 @username" (up to 9) to teleport that
 player to the saved point.
 Feature 17: ban to a spot. "setban" (bot owner / room owner /
 room admins / bot admins) saves the caller's current spot as the
-room's ban spot. "بن @username" bans that player, teleports them
-to the ban spot at once, and saves them in the room's ban list;
-every time a banned player enters the room they are teleported
-to the ban spot immediately, before any welcome message.
-"حذف بن @username" / "رفع بن @username" unbans, "لیست بن" lists
-the banned players.
+room's ban spot. "بن @username" bans that player and saves them
+in the room's ban list, even when they are not in the room (by
+username; the SDK has no username lookup, so an unknown player
+is stored by name and matched on entry); if they are in the
+room they are teleported to the ban spot at once. Every time a
+banned player enters the room they are teleported to the ban
+spot immediately, before any welcome message.
+"حذف بن @username" / "رفع بن @username" unbans (also while the
+player is out of the room), "لیست بن" lists the banned players.
 The room owner and room moderators cannot be banned (the server
-protects them); the bot says so clearly.
+protects them); the bot says so clearly. A player banned while
+out of the room whose role was unknown and who turns out to be
+the room owner/moderator is not teleported on entry, is taken
+off the ban list, and the bot says why in room chat.
 No other features. Token and room come ONLY from env. Never put a
 token here.
 
@@ -173,7 +179,8 @@ DM_FEATURES_TEXT = (
     "🔒 قفل کردن پلیر — با «قفل @username» اون پلیر قفل می‌شه و "
     "نمی‌تونه راه بره؛ با «حذف قفل @username» آزاد می‌شه\n"
     "🚫 بن کردن پلیر — با setban نقطه بن رو تنظیم کن؛ با "
-    "«بن @username» اون پلیر بن می‌شه و می‌ره به نقطه بن و هر بار "
+    "«بن @username» اون پلیر بن می‌شه، حتی اگه تو روم نباشه؛ "
+    "اگه تو روم باشه همون لحظه می‌ره به نقطه بن و هر بار "
     "وارد روم شد فوری همون‌جا تلپورت می‌شه؛ با «رفع بن @username» "
     "یا «حذف بن @username» از بن درمیاد و «لیست بن» بن‌شده‌ها رو "
     "نشون می‌ده\n"
@@ -221,8 +228,8 @@ HELP_CHUNKS = [
     "🔒 قفل @username — اون پلیر قفل می‌شه، نمی‌تونه راه بره\n"
     "🔓 حذف قفل @username — اون پلیر آزاد می‌شه\n"
     "🚫 setban — تنظیم نقطه بن توی جای فعلیت\n"
-    "🚫 بن @username — اون پلیر بن می‌شه و هر بار وارد شد می‌ره "
-    "به نقطه بن\n"
+    "🚫 بن @username — بن می‌شه، حتی اگه تو روم نباشه؛ "
+    "هر بار وارد شد می‌ره به نقطه بن\n"
     "🚫 رفع بن @username / حذف بن @username / لیست بن\n"
     "📣 setspam متن / spam 15 / stopspam — اسپم",
     "📍 g1 تا g9 — تلپورت مخصوص مالک‌ها و ادمین‌ها\n"
@@ -1206,6 +1213,18 @@ class PastiLBot(Bot):
                   f"already sent to ban spot this stay",
                   flush=True)
             return True
+        if self._is_room_owner(user):
+            # Banned while out of the room, role unknown then:
+            # the room owner can never be teleported/banned.
+            self._banned().pop(uid, None)
+            self._ban_join_done.discard(uid)
+            self._save()
+            print(f"[ban] @{user.username} is the room owner, "
+                  f"ban removed, not teleported source={source}",
+                  flush=True)
+            await self._call("ban", self.api.chat(
+                "مالک روم رو نمی‌تونم بن کنم 😕 سرور اجازه نمی‌ده"))
+            return True
         if self._ban_spot() is None:
             print(f"[ban] @{user.username} banned but no ban "
                   f"spot set (setban) source={source}", flush=True)
@@ -1217,6 +1236,20 @@ class PastiLBot(Bot):
         if ok:
             self._ban_join_done.add(uid)
             self._save()  # persist a possible id remap
+        elif error is not None and \
+                _is_restrict_moderator_error(error):
+            # Banned while out of the room, role unknown then:
+            # a room moderator can never be teleported/banned.
+            self._banned().pop(uid, None)
+            self._ban_join_done.discard(uid)
+            self._save()
+            print(f"[ban] @{user.username} is a room moderator, "
+                  f"ban removed, not teleported source={source}",
+                  flush=True)
+            await self._call("ban", self.api.chat(
+                f"@{user.username} مدیر رومه، نمی‌تونم بنش کنم 😕 "
+                f"سرور فقط به مالک روم اجازه می‌ده مدیر رو "
+                f"محدود کنه"))
         return True
 
     # ---- feature 13: lock (قفل), like Highrise lok ----
@@ -1926,9 +1959,80 @@ class PastiLBot(Bot):
                 if found is not None:
                     target_entry = found
             if target_entry is None:
-                print(f"[ban] @{target_name} not in room", flush=True)
-                await self._call("ban", self._reply_coro(
-                    f"@{target_name} تو روم نیست، نشد 😕"))
+                # Ban works even while the player is out of the
+                # room: save them in this room's ban list and
+                # teleport them to the ban spot on entry. The
+                # SDK has no username lookup, so a player the
+                # bot has seen before is saved under their real
+                # id (known_users), anyone else by name only and
+                # matched by username on entry (_ban_entry_for).
+                if target_name.lower() == BOT_USERNAME.lower():
+                    await self._call("ban", self._reply_coro(
+                        "خودمو نمی‌تونم بن کنم 😕"))
+                    return
+                existing = next(
+                    (info for info in banned.values()
+                     if isinstance(info, dict) and str(
+                         info.get("username", "")).lower()
+                     == target_name.lower()), None)
+                already = existing is not None
+                known_id = next(
+                    (uid for uid, name in self._state.get(
+                        "known_users", {}).items()
+                     if str(name).lower() == target_name.lower()),
+                    None)
+                label = target_name
+                if known_id is not None:
+                    label = str(self._state["known_users"]
+                                [known_id])
+                    if self.session is not None and \
+                            known_id == \
+                            self.session.room_info.owner_id:
+                        print(f"[ban] room owner @{label} cannot "
+                              f"be banned", flush=True)
+                        await self._call("ban", self._reply_coro(
+                            "مالک روم رو نمی‌تونم بن کنم 😕 "
+                            "سرور اجازه نمی‌ده"))
+                        return
+                    # Role check when possible; if it fails, ban
+                    # anyway and _enforce_ban handles a moderator
+                    # on entry with a clear message.
+                    try:
+                        priv = await asyncio.wait_for(
+                            self.api.privileges(known_id),
+                            timeout=15)
+                    except Exception as e:
+                        priv = None
+                        print(f"[ban] privileges check for "
+                              f"@{label} failed: {e!r}",
+                              flush=True)
+                    if priv is not None and getattr(
+                            priv, "moderator", None):
+                        print(f"[ban] room moderator @{label} "
+                              f"cannot be banned", flush=True)
+                        await self._call("ban", self._reply_coro(
+                            f"@{label} مدیر رومه، نمی‌تونم بنش "
+                            f"کنم 😕 سرور فقط به مالک روم اجازه "
+                            f"می‌ده مدیر رو محدود کنه"))
+                        return
+                    key = known_id
+                else:
+                    key = f"name:{target_name.lower()}"
+                if already:
+                    # Keep the originally saved username casing.
+                    label = str(existing.get("username", label))
+                else:
+                    banned[key] = {"username": label}
+                self._save()
+                print(f"[ban] @{label} banned by {user.username} "
+                      f"while out of room already={already} "
+                      f"key={key}", flush=True)
+                reply = (f"@{label} از قبل بنه 🚫 وقتی وارد روم "
+                         f"بشه می‌ره به نقطه بن" if already else
+                         f"@{label} بن شد 🚫 الان تو روم نیست؛ "
+                         f"وقتی وارد روم بشه فوری می‌ره به "
+                         f"نقطه بن")
+                await self._call("ban", self._reply_coro(reply))
                 return
             label = target_entry.user.username
             if self._is_self(target_entry.user):
@@ -1961,7 +2065,19 @@ class PastiLBot(Bot):
                     f"سرور فقط به مالک روم اجازه می‌ده مدیر رو "
                     f"محدود کنه"))
                 return
-            already = target_entry.user.id in banned
+            already = any(
+                isinstance(info, dict) and str(
+                    info.get("username", "")).lower()
+                == label.lower() for info in banned.values())
+            # Drop a by-name entry saved while they were out of
+            # the room; the real id entry replaces it.
+            for uid, info in list(banned.items()):
+                if uid != target_entry.user.id and isinstance(
+                        info, dict) and str(
+                        info.get("username", "")).lower() == \
+                        label.lower():
+                    banned.pop(uid)
+                    self._ban_join_done.discard(uid)
             banned[target_entry.user.id] = {"username": label}
             self._save()
             ok, error = await self._teleport_to_ban_spot(
