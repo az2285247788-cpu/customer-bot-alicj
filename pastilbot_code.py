@@ -66,6 +66,12 @@ write "p1 @username" / "g1 @username" (up to 9) to teleport that
 player to the saved point.
 No other features. Token and room come ONLY from env. Never put a
 token here.
+
+TEMPORARY (2026-12-31, boost test): every inbound websocket frame
+is logged in full with a timestamp (see _install_frame_logging)
+and all known SDK event subscriptions are requested, to check
+whether a room boost reaches the bot at all. Remove both after
+the test.
 """
 from __future__ import annotations
 
@@ -83,6 +89,42 @@ import urllib.parse
 import urllib.request
 
 from sukarisebot import Bot, Location, Position, User
+
+
+# ---- TEMPORARY boost test: log every inbound frame in full ----
+# The SDK discards frame types it does not know (only a debug log
+# with the type name), so hook aiohttp's websocket receive - the
+# one path every server frame takes, handshake included - and
+# print timestamp + full raw content before the SDK sees it.
+# Remove after the boost test (2026-12-31).
+def _install_frame_logging() -> None:
+    try:
+        from aiohttp import ClientWebSocketResponse, WSMsgType
+    except Exception as e:  # never break the bot for a debug log
+        print(f"[frame] logging unavailable: {e!r}", flush=True)
+        return
+    if getattr(ClientWebSocketResponse, "_pastil_frame_log", False):
+        return
+    original_receive = ClientWebSocketResponse.receive
+
+    async def logged_receive(self, timeout=None):
+        msg = await original_receive(self, timeout)
+        try:
+            if msg.type in (WSMsgType.TEXT, WSMsgType.BINARY):
+                stamp = datetime.datetime.now().isoformat(
+                    timespec="milliseconds")
+                print(f"[frame {stamp}] {msg.data!r}", flush=True)
+        except Exception:
+            pass  # logging must never break frame delivery
+        return msg
+
+    ClientWebSocketResponse.receive = logged_receive
+    ClientWebSocketResponse._pastil_frame_log = True
+    print("[frame] temporary full-frame logging ON "
+          "(boost test, remove after)", flush=True)
+
+
+_install_frame_logging()
 
 OWNER_USERNAME = os.environ.get("OWNER_USERNAME", "CJ.AZ.1")
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "PastiLBot")
@@ -981,6 +1023,18 @@ class PastiLBot(Bot):
             print(f"[place] restore error: {e!r}", flush=True)
 
     # ---- lifecycle ----
+    def _subscriptions(self):
+        # TEMPORARY boost test (2026-12-31): request every event
+        # subscription the SDK knows, not only the ones with
+        # handlers below, so a boost frame - if the server sends
+        # one under any of these - reaches the frame log. Remove
+        # after the test; the SDK default then applies again.
+        return frozenset({
+            "chat", "emote", "reaction", "user_joined", "user_left",
+            "user_moved", "channel", "moderation", "tip_reaction",
+            "message",
+        })
+
     async def on_start(self, session) -> None:
         print(f"[bot] online in {session.room_info.room_name} "
               f"subs={sorted(self._subscriptions())}", flush=True)
