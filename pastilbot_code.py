@@ -584,6 +584,54 @@ class PastiLBot(Bot):
         return self.session is not None and \
             user.id == self.session.room_info.owner_id
 
+    def _teleport_fail_message(self, error: Exception,
+                               moved_user: User,
+                               target_label: str,
+                               bring: bool = False) -> str:
+        """Clear Persian reason for a refused teleport.
+
+        Live 2026-12-30: Alireza was a room ADMIN (not the room
+        owner), the target was not the room owner either, yet
+        "ببرم" only said "نشد ببرمت". The server's misleading
+        "needs moderator rights" error has two different causes
+        and they must not be confused: teleporting the room
+        OWNER is always refused, but if the moved player is not
+        the room owner, that same error means the BOT is not a
+        moderator of this room (e.g. a rented/new room where it
+        was never made moderator). Other refusals (disconnect,
+        target gone, blocked destination, rate limit) also get
+        their own clear message; the exact server error is in
+        the [teleport] log line.
+        """
+        text = f"{type(error).__name__}: {error}".lower()
+        if "moderator rights" in text or "not a moderator" in text \
+                or "no permission" in text or "forbidden" in text:
+            if self._is_room_owner(moved_user):
+                return ("مالک روم رو نمی‌تونم تلپورت کنم 😕 "
+                        "سرور اجازه نمی‌ده")
+            return ("مدیر این روم نیستم، نمی‌تونم تلپورت کنم 😕 "
+                    "اول مدیرم کن")
+        if "not in this room" in text or "not in the room" in text \
+                or "no such user" in text or "user not found" in text:
+            return f"@{target_label} تو روم نیست، نشد 😕"
+        if "timeout" in text or "notconnected" in text \
+                or "not connected" in text or "connection" in text \
+                or "disconnected" in text \
+                or "name resolution" in text or "молчит" in text \
+                or "не подключ" in text:
+            return ("ارتباطم با سرور قطع شده 😕 "
+                    "یه کم صبر کن دوباره بزن")
+        if "rate" in text or "too many" in text or "лимит" in text:
+            return "سرور می‌گه صبر کن 😕 چند ثانیه دیگه دوباره بزن"
+        if "occupied" in text or "blocked" in text \
+                or "invalid" in text or "unreachable" in text \
+                or "destination" in text:
+            if bring:
+                return "جای کنارت بسته‌ست 😕 یه جای دیگه وایسا دوباره بزن"
+            return (f"جای کنار @{target_label} بسته‌ست 😕 "
+                    f"بهش بگو یه قدم جابه‌جا بشه")
+        return "سرور تلپورت رو قبول نکرد 😕 یه بار دیگه بزن"
+
     # ---- feature 15: commands in DM ----
     def _remember_user(self, user: User, save: bool = True) -> None:
         # A DM event carries only the sender id, never the username,
@@ -881,6 +929,11 @@ class PastiLBot(Bot):
             for entry in await asyncio.wait_for(
                     self.api.list_room_users(), timeout=15):
                 self._seen[entry.user.id] = (time.time(), entry.location)
+                if isinstance(entry.location, Position):
+                    # Seed last floor spot too, so "ببرم" to a
+                    # player who later sits still knows where
+                    # they were standing.
+                    self._floor_seen[entry.user.id] = entry.location
                 self._remember_user(entry.user, save=False)
             self._save()
         except Exception as e:
@@ -1408,8 +1461,10 @@ class PastiLBot(Bot):
                 print(f"[points] {name} teleport of "
                       f"{move_label} refused: {e!r}", flush=True)
                 if "moderator rights" in str(e).lower():
-                    reply = ("مالک روم رو نمی‌تونم تلپورت کنم 😕 "
-                             "سرور اجازه نمی‌ده")
+                    # Moved player is the room owner -> protected;
+                    # anyone else -> the bot is not moderator here.
+                    reply = self._teleport_fail_message(
+                        e, move_user, move_label)
                 elif target_name:
                     reply = f"نشد @{move_label} رو ببرم به نقطه {name} 😕"
                 else:
@@ -1804,13 +1859,18 @@ class PastiLBot(Bot):
                 for entry in fresh:
                     self._seen[entry.user.id] = (time.time(),
                                                   entry.location)
+                    if isinstance(entry.location, Position):
+                        self._floor_seen[entry.user.id] = \
+                            entry.location
                     if entry.user.id == user.id and \
                             isinstance(entry.location, Position):
                         caller_pos = entry.location
                     if entry.user.username.lower() == target_name.lower():
                         target_entry = entry
             except Exception as e:
-                print(f"[teleport] roster failed: {e!r}", flush=True)
+                print(f"[teleport] '{verb}' roster failed for "
+                      f"{user.username} -> @{target_name}: {e!r}",
+                      flush=True)
             if target_entry is None:
                 found = self.room.find(target_name)
                 if found is not None:
@@ -1840,25 +1900,41 @@ class PastiLBot(Bot):
                 # Sitting target: location is an AnchorPosition with
                 # no floor coordinates; use last known floor spot.
                 target_pos = self._floor_seen.get(target_entry.user.id)
+                if target_pos is None:
+                    seen = self._seen.get(target_entry.user.id)
+                    if seen and isinstance(seen[1], Position):
+                        target_pos = seen[1]
                 print(f"[teleport] 'ببرم @{target_label}' target "
                       f"sitting, last floor pos={target_pos!r}",
                       flush=True)
+            print(f"[teleport] '{verb} @{target_label}' by "
+                  f"{user.username} caller_room_owner="
+                  f"{self._is_room_owner(user)} target_room_owner="
+                  f"{self._is_room_owner(target_entry.user)} "
+                  f"caller_pos={caller_pos!r} "
+                  f"target_loc={target_entry.location!r} "
+                  f"target_pos={target_pos!r}", flush=True)
             if bring:
                 move_id, dest = target_entry.user.id, caller_pos
                 if dest is None:
                     print(f"[teleport] 'بیارش @{target_label}' no "
-                          f"destination position", flush=True)
+                          f"destination position (caller sitting?)",
+                          flush=True)
                     await self._call("teleport", self._reply_coro(
-                        "نشد بیارمش 😕"))
+                        "جای کنارت رو نمی‌دونم 😕 "
+                        "وقتی وایسادی دوباره بزن"))
                     return
                 try:
                     await asyncio.wait_for(
                         self.api.teleport_user(move_id, dest), timeout=15)
                 except Exception as e:
                     print(f"[teleport] 'بیارش @{target_label}' by "
-                          f"{user.username} refused: {e!r}", flush=True)
+                          f"{user.username} refused: "
+                          f"{type(e).__name__}: {e} ({e!r})", flush=True)
                     await self._call("teleport", self._reply_coro(
-                        "نشد بیارمش 😕"))
+                        self._teleport_fail_message(
+                            e, target_entry.user, target_label,
+                            bring=True)))
                     return
                 print(f"[teleport] 'بیارش @{target_label}' by "
                       f"{user.username} ok", flush=True)
@@ -1873,10 +1949,18 @@ class PastiLBot(Bot):
             # rate limit and retry once with fresh positions; verify
             # the caller really arrived near the target.
             if target_pos is None:
+                # Target is sitting and the bot never saw them
+                # standing (e.g. they were already seated when
+                # the bot joined): AnchorPosition has no floor
+                # coordinates and no API gives the furniture's
+                # spot, so say exactly that instead of a bare
+                # "نشد ببرمت".
                 print(f"[teleport] 'ببرم @{target_label}' no "
-                      f"destination position", flush=True)
+                      f"destination position (target sitting, "
+                      f"floor spot unknown)", flush=True)
                 await self._call("teleport", self._reply_coro(
-                    "نشد ببرمت 😕"))
+                    f"@{target_label} نشسته و جاش رو نمی‌دونم 😕 "
+                    f"وقتی وایساد دوباره بزن"))
                 return
             print(f"[teleport] 'ببرم @{target_label}' by "
                   f"{user.username} caller_pos={caller_pos!r} "
@@ -1884,6 +1968,8 @@ class PastiLBot(Bot):
             offsets = [(0.8, 0.0), (-0.8, 0.0), (0.0, 0.8), (0.0, -0.8),
                        (0.0, 0.0), (1.2, 1.2), (-1.2, 1.2),
                        (1.2, -1.2), (-1.2, -1.2)]
+            last_error = None
+            ack_not_arrived = False
             for pass_no in (1, 2):
                 if pass_no == 2:
                     await asyncio.sleep(TAKE_RATE_WAIT)
@@ -1900,8 +1986,10 @@ class PastiLBot(Bot):
                                     isinstance(entry.location, Position):
                                 target_pos = entry.location
                     except Exception as e:
+                        last_error = e
                         print(f"[teleport] 'ببرم' refresh failed: "
-                              f"{e!r}", flush=True)
+                              f"{type(e).__name__}: {e} ({e!r})",
+                              flush=True)
                     print(f"[teleport] 'ببرم @{target_label}' retry "
                           f"pass, target_pos={target_pos!r}",
                           flush=True)
@@ -1920,6 +2008,7 @@ class PastiLBot(Bot):
                                 self.api.teleport_user(user.id, dest),
                                 timeout=15)
                         except Exception as e:
+                            last_error = e
                             print(f"[teleport] 'ببرم @{target_label}' "
                                   f"pass={pass_no} attempt={attempt} "
                                   f"dest x={dest.x} y={dest.y} "
@@ -1927,15 +2016,17 @@ class PastiLBot(Bot):
                                   f"{type(e).__name__}: {e} ({e!r})",
                                   flush=True)
                             if "moderator rights" in str(e).lower():
-                                # Rights refusal (room owner is
-                                # protected, or bot not moderator):
-                                # other spots cannot fix it. Say so
-                                # clearly; the bot does NOT walk
-                                # anywhere (Alireza: bot stays put).
+                                # Rights refusal: caller is the
+                                # room owner (protected) OR the bot
+                                # is not moderator of this room.
+                                # Other spots cannot fix either;
+                                # say which one it is clearly; the
+                                # bot does NOT walk anywhere
+                                # (Alireza: bot stays put).
                                 await self._call(
                                     "teleport", self._reply_coro(
-                                        "مالک روم رو نمی‌تونم تلپورت "
-                                        "کنم 😕 سرور اجازه نمی‌ده"))
+                                        self._teleport_fail_message(
+                                            e, user, target_label)))
                                 print(f"[teleport] 'ببرم @{target_label}'"
                                       f" rights refusal, bot stays",
                                       flush=True)
@@ -1965,10 +2056,21 @@ class PastiLBot(Bot):
                             await self._call("teleport", self._reply_coro(
                                 f"بردمت پیش @{target_label} ✅"))
                             return
+                        ack_not_arrived = True
                         await asyncio.sleep(TAKE_RETRY_DELAY)
             print(f"[teleport] 'ببرم @{target_label}' by "
-                  f"{user.username} all attempts refused", flush=True)
-            await self._call("teleport", self._reply_coro("نشد ببرمت 😕"))
+                  f"{user.username} all attempts failed "
+                  f"last_error={last_error!r} "
+                  f"ack_not_arrived={ack_not_arrived}", flush=True)
+            if last_error is not None:
+                reply = self._teleport_fail_message(
+                    last_error, user, target_label)
+            elif ack_not_arrived:
+                reply = ("سرور قبول کرد ولی جابه‌جا نشدی 😕 "
+                         "یه بار دیگه بزن")
+            else:
+                reply = "نشد ببرمت 😕 یه بار دیگه بزن"
+            await self._call("teleport", self._reply_coro(reply))
             return
         if text != "ربات بیا":
             return
