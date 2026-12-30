@@ -70,7 +70,8 @@ room's ban spot. "بن @username" bans that player, teleports them
 to the ban spot at once, and saves them in the room's ban list;
 every time a banned player enters the room they are teleported
 to the ban spot immediately, before any welcome message.
-"حذف بن @username" unbans, "لیست بن" lists the banned players.
+"حذف بن @username" / "رفع بن @username" unbans, "لیست بن" lists
+the banned players.
 The room owner and room moderators cannot be banned (the server
 protects them); the bot says so clearly.
 No other features. Token and room come ONLY from env. Never put a
@@ -173,10 +174,12 @@ DM_FEATURES_TEXT = (
     "نمی‌تونه راه بره؛ با «حذف قفل @username» آزاد می‌شه\n"
     "🚫 بن کردن پلیر — با setban نقطه بن رو تنظیم کن؛ با "
     "«بن @username» اون پلیر بن می‌شه و می‌ره به نقطه بن و هر بار "
-    "وارد روم شد فوری همون‌جا تلپورت می‌شه؛ با «حذف بن @username» "
-    "از بن درمیاد و «لیست بن» بن‌شده‌ها رو نشون می‌ده\n"
-    "📊 وضعیت — بنویس «وضعیت» تا بگم تو چه رومی‌ام و هوش مصنوعی، "
-    "تلپورت و اسپم روشنن یا خاموش\n"
+    "وارد روم شد فوری همون‌جا تلپورت می‌شه؛ با «رفع بن @username» "
+    "یا «حذف بن @username» از بن درمیاد و «لیست بن» بن‌شده‌ها رو "
+    "نشون می‌ده\n"
+    "📊 وضعیت — بنویس «وضعیت» تا بگم تو چه رومی‌ام، هوش مصنوعی، "
+    "تلپورت و اسپم روشنن یا خاموش و آیدی بن‌شده‌های این روم رو "
+    "نشون بدم\n"
     "💌 دستورها توی پیوی — هر دستوری که توی روم کار می‌کنه، توی "
     "پیوی من هم کار می‌کنه\n"
     "📍 تلپورت پلیر به نقطه — مالک‌ها و ادمین‌ها با p1 @username "
@@ -220,7 +223,7 @@ HELP_CHUNKS = [
     "🚫 setban — تنظیم نقطه بن توی جای فعلیت\n"
     "🚫 بن @username — اون پلیر بن می‌شه و هر بار وارد شد می‌ره "
     "به نقطه بن\n"
-    "🚫 حذف بن @username / لیست بن — برداشتن بن و لیست بن‌شده‌ها\n"
+    "🚫 رفع بن @username / حذف بن @username / لیست بن\n"
     "📣 setspam متن / spam 15 / stopspam — اسپم",
     "📍 g1 تا g9 — تلپورت مخصوص مالک‌ها و ادمین‌ها\n"
     "📍 setp1 و setg1 — تنظیم نقطه p1 و g1 (تا ۹)\n"
@@ -282,7 +285,7 @@ def _is_command(message: str) -> bool:
         return True
     if text.startswith(("شبیه ", "بیارش ", "ببرم ", "ادمین ",
                         "حذف ادمین ", "قفل ", "حذف قفل ",
-                        "بن ", "حذف بن ",
+                        "بن ", "حذف بن ", "رفع بن ",
                         "setspam ", "spam ")):
         return True
     if re.fullmatch(r"set[pg][1-9]", text.lower()):
@@ -772,6 +775,7 @@ class PastiLBot(Bot):
                 text.lower() == "setban" or \
                 text.startswith(("بیارش ", "ببرم ", "قفل ",
                                  "حذف قفل ", "بن ", "حذف بن ",
+                                 "رفع بن ",
                                  "setspam ", "spam ")) or \
                 re.fullmatch(r"set[pg][1-9]", text.lower()):
             return await self._is_privileged(user)
@@ -1778,7 +1782,8 @@ class PastiLBot(Bot):
                 or q_text.startswith(("شبیه ", "بیارش ", "ببرم ",
                                       "ادمین ", "حذف ادمین ",
                                       "قفل ", "حذف قفل ",
-                                      "بن ", "حذف بن "))
+                                      "بن ", "حذف بن ",
+                                      "رفع بن "))
                 or q_text in ("لیست بن",)
                 or cmd in ("setspam", "spam", "stopspam", "setban"))
             if question and not known:
@@ -1813,11 +1818,12 @@ class PastiLBot(Bot):
         # Feature 17: ban to a spot (privileged roles).
         # "setban" saves the caller's current spot as the ban
         # spot; "بن @username" bans + teleports at once (and on
-        # every later entry, see _enforce_ban); "حذف بن @username"
+        # every later entry, see _enforce_ban); "حذف بن @username" /
+        # "رفع بن @username"
         # unbans; "لیست بن" lists the banned players.
         ban_text = text.replace("‌", " ")
         if ban_text.lower() == "setban" or ban_text == "لیست بن" \
-                or ban_text.startswith(("بن ", "حذف بن ")):
+                or ban_text.startswith(("بن ", "حذف بن ", "رفع بن ")):
             if not await self._is_privileged(user):
                 print(f"[ban] '{ban_text}' denied for "
                       f"{user.username}", flush=True)
@@ -1867,8 +1873,9 @@ class PastiLBot(Bot):
                 await self._call("ban", self._reply_coro(
                     "نقطه بن تنظیم شد 🚫"))
                 return
-            unban = ban_text.startswith("حذف بن ")
-            verb = "حذف بن" if unban else "بن"
+            unban = ban_text.startswith(("حذف بن ", "رفع بن "))
+            verb = ("حذف بن" if ban_text.startswith("حذف بن ")
+                    else "رفع بن" if unban else "بن")
             target_name = ban_text[len(verb):].strip() \
                 .lstrip("@").strip()
             if not target_name:
