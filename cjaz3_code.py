@@ -703,14 +703,35 @@ class CJAZ3Bot(Bot):
                     out.append(own_by_cat[cat]); seen_cats.add(cat)
         return out
 
+    async def _wear_raw(self, items):
+        """Send SetOutfitRequest directly, skipping only the SDK's
+        client-side category check. That check guesses categories
+        from id prefixes, so a custom "cl-..." shirt looks like no
+        shirt at all and the SDK refuses ("body not covered")
+        before the server ever sees the outfit -- yet adding a
+        real shirt then fails server-side with "two shirt items",
+        because the server knows cl-... IS the shirt. The server
+        still validates everything; this just lets it decide."""
+        body = {"outfit": [{
+            "type": getattr(it, "type", "clothing"),
+            "amount": getattr(it, "amount", 1),
+            "id": it.id,
+            "account_bound": bool(getattr(it, "account_bound", False)),
+            "active_palette": getattr(it, "active_palette", None),
+        } for it in items]}
+        await asyncio.wait_for(
+            self.api._requester.request(
+                "SetOutfitRequest", "info", body), timeout=15)
+
     async def _wear_robust(self, items, own_items):
-        """Copy ALL outfit items. Try full outfit, then cleaned
+        """Copy ALL outfit items. Try full outfit, then the same
+        outfit sent raw (custom cl-... shirt: SDK prefix check
+        blocks it, server accepts it as the shirt), then cleaned
         variants that differ only in added coverage (own pants /
-        own shirt). A custom cl-... item already fills the shirt
-        slot, so adding own shirt causes "two shirt items": on that
-        error drop the ADDED shirt, never hats/wings/necklace/
-        tattoos. Accessories are only dropped as a last resort if
-        every variant fails for an unknown reason."""
+        own shirt). If the server still rejects the cl-... item,
+        replace ONLY it with the bot's own shirt and keep every
+        hat/wing/necklace/tattoo. Accessories are only dropped
+        as a last resort if every variant fails unknown."""
         print("[outfit] items=" + repr(
             [(getattr(i, "id", "?"), getattr(i, "type", "?"),
               bool(getattr(i, "account_bound", False)))
@@ -722,6 +743,17 @@ class CJAZ3Bot(Bot):
             print(f"[outfit] full wear failed: {e!r}", flush=True)
             last = e
         base = self._clean_outfit(items, own_items, add_coverage=False)
+        # Raw send of the complete copied outfit: the only way a
+        # cl-... shirt (no shirt- prefix) reaches the server,
+        # which counts it as the shirt slot. Copies EVERYTHING.
+        try:
+            await self._wear_raw(base)
+            print(f"[outfit] raw wear ok ({len(base)} items)",
+                  flush=True)
+            return len(base)
+        except Exception as e:
+            last = e
+            print(f"[outfit] raw wear failed: {e!r}", flush=True)
         own_by_cat = {}
         for it in own_items or []:
             if getattr(it, "type", "") != "clothing":
@@ -736,6 +768,20 @@ class CJAZ3Bot(Bot):
                      if c in own_by_cat and own_by_cat[c].id not in base_ids]
             if extra:
                 variants.append(list(base) + extra)
+        # If the server itself rejects the custom cl-... shirt,
+        # replace ONLY it with the bot's own shirt (+ own pants
+        # if the copied pants do not count as coverage either),
+        # keeping every hat/wing/necklace/tattoo/bag.
+        no_cl = [i for i in base
+                 if not str(i.id).startswith("cl-")]
+        if len(no_cl) < len(base) and "shirt" in own_by_cat:
+            for cats in (("shirt",), ("shirt", "pants")):
+                extra = [own_by_cat[c] for c in cats
+                         if c in own_by_cat
+                         and own_by_cat[c].id not in
+                         {i.id for i in no_cl}]
+                if extra:
+                    variants.append(list(no_cl) + extra)
         essential = set(self._BODY_PARTS) | {
             "shirt", "pants", "skirt", "dress", "fullsuit"}
         # Phase 1: variants; only drop added coverage on a slot
