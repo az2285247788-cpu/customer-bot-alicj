@@ -662,13 +662,13 @@ class CJAZ3Bot(Bot):
 
     @classmethod
     def _clean_outfit(cls, items, own_items):
-        """Clothing only, no account-bound, no dup id/category;
-        fill missing body parts / covering from bot's own outfit."""
+        """Clothing only (drop pet/non-clothing), no dup id/category;
+        KEEP account-bound clothing: a PREMIUM bot may wear any
+        catalog item, so hat/wings/necklace must stay. Fill missing
+        body parts / covering from bot's own outfit."""
         out, seen_ids, seen_cats = [], set(), set()
         for it in items or []:
             if getattr(it, "type", "") != "clothing":
-                continue
-            if getattr(it, "account_bound", False):
                 continue
             if it.id in seen_ids:
                 continue
