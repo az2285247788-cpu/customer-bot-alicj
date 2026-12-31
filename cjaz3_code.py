@@ -2449,7 +2449,90 @@ class CJAZ3Bot(Bot):
             try:
                 items = await asyncio.wait_for(
                     self.api.outfit_of(target_id), timeout=15)
-                await asyncio.wait_for(self.api.wear(items), timeout=15)
+                print(f"[outfit] @{target_label} items="
+                      f"{[(i.type, i.id, i.account_bound) for i in items]}",
+                      flush=True)
+                # wear() rejects the WHOLE outfit if it contains a
+                # non-clothing item, a duplicate base category, a
+                # missing body part, or (server-side) an account-bound
+                # / non-catalog item. A player's current skin can
+                # contain such items (pet, held item, bound tattoo),
+                # so try progressively cleaned variants instead of
+                # failing on the first refusal.
+                def _clean(src, drop_bound=False, dedupe_cat=False):
+                    out, seen_ids, seen_cats = [], set(), set()
+                    for it in src:
+                        if getattr(it, "type", "") != "clothing":
+                            continue
+                        if drop_bound and getattr(it, "account_bound",
+                                                  False):
+                            continue
+                        if it.id in seen_ids:
+                            continue
+                        if dedupe_cat:
+                            m = re.match(
+                                r"^(body-flesh|eyebrow|eye|nose|mouth|"
+                                r"shirt|pants|skirt|dress|fullsuit)"
+                                r"(?:[-_]|$)", it.id)
+                            if m:
+                                if m.group(1) in seen_cats:
+                                    continue
+                                seen_cats.add(m.group(1))
+                        seen_ids.add(it.id)
+                        out.append(it)
+                    return out
+
+                variants = [items, _clean(items),
+                            _clean(items, dedupe_cat=True),
+                            _clean(items, drop_bound=True,
+                                   dedupe_cat=True)]
+                # Fill missing body parts / covering from the bot's
+                # own current outfit (SDK requires them present).
+                try:
+                    own = await asyncio.wait_for(
+                        self.my_outfit(), timeout=15)
+                except Exception:
+                    own = []
+                if own:
+                    base = _clean(items, drop_bound=True,
+                                  dedupe_cat=True)
+                    have = {re.match(
+                        r"^(body-flesh|eyebrow|eye|nose|mouth|shirt|"
+                        r"pants|skirt|dress|fullsuit)(?:[-_]|$)",
+                        i.id).group(1)
+                        for i in base if re.match(
+                            r"^(body-flesh|eyebrow|eye|nose|mouth|"
+                            r"shirt|pants|skirt|dress|fullsuit)"
+                            r"(?:[-_]|$)", i.id)}
+                    filled = list(base)
+                    for it in _clean(own, dedupe_cat=True):
+                        m = re.match(
+                            r"^(body-flesh|eyebrow|eye|nose|mouth|"
+                            r"shirt|pants|skirt|dress|fullsuit)"
+                            r"(?:[-_]|$)", it.id)
+                        if m and m.group(1) not in have:
+                            filled.append(it)
+                            have.add(m.group(1))
+                    variants.append(filled)
+                seen_variants, last_err = set(), None
+                for variant in variants:
+                    key = tuple(i.id for i in variant)
+                    if not variant or key in seen_variants:
+                        continue
+                    seen_variants.add(key)
+                    try:
+                        await asyncio.wait_for(
+                            self.api.wear(variant), timeout=15)
+                        items = variant
+                        last_err = None
+                        break
+                    except Exception as e:
+                        last_err = e
+                        print(f"[outfit] wear variant "
+                              f"({len(variant)} items) failed: {e!r}",
+                              flush=True)
+                if last_err is not None:
+                    raise last_err
             except Exception as e:
                 print(f"[outfit] copy @{target_label} failed: {e!r}",
                       flush=True)
