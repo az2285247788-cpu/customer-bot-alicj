@@ -661,11 +661,16 @@ class CJAZ3Bot(Bot):
         return m.group(1) if m else None
 
     @classmethod
-    def _clean_outfit(cls, items, own_items):
+    def _clean_outfit(cls, items, own_items, add_coverage=True):
         """Clothing only (drop pet/non-clothing), no dup id/category;
         KEEP account-bound clothing: a PREMIUM bot may wear any
         catalog item, so hat/wings/necklace must stay. Fill missing
-        body parts / covering from bot's own outfit."""
+        body parts from bot's own outfit. Coverage (shirt/pants) is
+        only added when add_coverage: a custom "cl-..." item already
+        counts as the shirt (or pants) slot server-side even though
+        its id has no shirt-/pants- prefix, so blindly adding the
+        bot's own shirt on top causes a "two shirt items" rejection
+        and must not happen when the outfit may already cover."""
         out, seen_ids, seen_cats = [], set(), set()
         for it in items or []:
             if getattr(it, "type", "") != "clothing":
@@ -692,15 +697,20 @@ class CJAZ3Bot(Bot):
         covered = ({"shirt", "pants"} <= seen_cats or
                    {"shirt", "skirt"} <= seen_cats or
                    "dress" in seen_cats or "fullsuit" in seen_cats)
-        if not covered:
+        if add_coverage and not covered:
             for cat in ("shirt", "pants"):
                 if cat not in seen_cats and cat in own_by_cat:
                     out.append(own_by_cat[cat]); seen_cats.add(cat)
         return out
 
     async def _wear_robust(self, items, own_items):
-        """Try full outfit, then cleaned, then drop rejected items
-        one by one (accessories first) keeping body+covering."""
+        """Copy ALL outfit items. Try full outfit, then cleaned
+        variants that differ only in added coverage (own pants /
+        own shirt). A custom cl-... item already fills the shirt
+        slot, so adding own shirt causes "two shirt items": on that
+        error drop the ADDED shirt, never hats/wings/necklace/
+        tattoos. Accessories are only dropped as a last resort if
+        every variant fails for an unknown reason."""
         print("[outfit] items=" + repr(
             [(getattr(i, "id", "?"), getattr(i, "type", "?"),
               bool(getattr(i, "account_bound", False)))
@@ -711,38 +721,133 @@ class CJAZ3Bot(Bot):
         except Exception as e:
             print(f"[outfit] full wear failed: {e!r}", flush=True)
             last = e
-        current = self._clean_outfit(items, own_items)
+        base = self._clean_outfit(items, own_items, add_coverage=False)
+        own_by_cat = {}
+        for it in own_items or []:
+            if getattr(it, "type", "") != "clothing":
+                continue
+            cat = self._outfit_cat(it.id)
+            if cat in ("shirt", "pants") and cat not in own_by_cat:
+                own_by_cat[cat] = it
+        base_ids = {i.id for i in base}
+        variants = [list(base)]
+        for cats in (("pants",), ("shirt",), ("shirt", "pants")):
+            extra = [own_by_cat[c] for c in cats
+                     if c in own_by_cat and own_by_cat[c].id not in base_ids]
+            if extra:
+                variants.append(list(base) + extra)
         essential = set(self._BODY_PARTS) | {
             "shirt", "pants", "skirt", "dress", "fullsuit"}
+        # Phase 1: variants; only drop added coverage on a slot
+        # conflict, or an item the server explicitly names.
+        for variant in variants:
+            current = list(variant)
+            added = {i.id for i in current} - base_ids
+            for _ in range(len(current) + 2):
+                if not current:
+                    break
+                try:
+                    await asyncio.wait_for(self.api.wear(current),
+                                           timeout=15)
+                    print(f"[outfit] cleaned wear ok "
+                          f"({len(current)} items)", flush=True)
+                    return len(current)
+                except Exception as e:
+                    last = e
+                    print(f"[outfit] cleaned wear failed "
+                          f"({len(current)} items): {e!r}", flush=True)
+                    msg = str(e).lower()
+                    drop = None
+                    # Slot conflict: drop OUR added item of that
+                    # slot, keep every copied accessory.
+                    for slot in ("shirt", "pants", "skirt", "dress",
+                                 "fullsuit"):
+                        if f"two {slot}" in msg:
+                            for it in current:
+                                if (it.id in added and
+                                        self._outfit_cat(it.id) == slot):
+                                    drop = it
+                                    break
+                        if drop is not None:
+                            break
+                    if drop is None and "two " in msg:
+                        # Conflict but not with an added item: the
+                        # copied outfit itself has two of a basic
+                        # slot; drop the later basic duplicate,
+                        # never an accessory.
+                        seen = set()
+                        for it in current:
+                            cat = self._outfit_cat(it.id)
+                            if cat in essential and cat in seen:
+                                drop = it
+                                break
+                            if cat is not None:
+                                seen.add(cat)
+                    if drop is None and "two " in msg:
+                        for slot in ("shirt", "pants", "skirt",
+                                     "dress", "fullsuit"):
+                            if f"two {slot}" in msg:
+                                for it in current:
+                                    if self._outfit_cat(it.id) == slot:
+                                        drop = it
+                                        break
+                            if drop is not None:
+                                break
+                    if drop is None:
+                        for it in current:
+                            if it.id and it.id in str(e) \
+                                    and it.id in added:
+                                drop = it
+                                break
+                    if drop is None:
+                        break  # try next coverage variant
+                    print(f"[outfit] dropping added/duplicate "
+                          f"{drop.id}", flush=True)
+                    current = [i for i in current if i is not drop]
+                    added.discard(drop.id)
+        # Phase 2 (last resort): unknown rejection on every variant.
+        # Drop one non-essential item at a time from the fullest
+        # variant, accessories last in list order reversed.
+        current = list(variants[-1])
         for _ in range(len(current) + 2):
             if not current:
                 break
             try:
-                await asyncio.wait_for(self.api.wear(current), timeout=15)
-                print(f"[outfit] cleaned wear ok ({len(current)} items)",
-                      flush=True)
+                await asyncio.wait_for(self.api.wear(current),
+                                       timeout=15)
+                print(f"[outfit] fallback wear ok "
+                      f"({len(current)} items)", flush=True)
                 return len(current)
             except Exception as e:
                 last = e
-                print(f"[outfit] cleaned wear failed "
+                print(f"[outfit] fallback wear failed "
                       f"({len(current)} items): {e!r}", flush=True)
-                msg = str(e)
                 drop = None
-                for it in current:
-                    if it.id and it.id in msg:
-                        drop = it; break
+                msg = str(e).lower()
+                if "two " in msg:
+                    for slot in ("shirt", "pants", "skirt",
+                                 "dress", "fullsuit"):
+                        if f"two {slot}" in msg:
+                            for it in current:
+                                if self._outfit_cat(it.id) == slot:
+                                    drop = it
+                                    break
+                        if drop is not None:
+                            break
                 if drop is None:
-                    # drop last non-essential accessory
+                    for it in current:
+                        if it.id and it.id in str(e):
+                            drop = it
+                            break
+                if drop is None:
                     for it in reversed(current):
                         if self._outfit_cat(it.id) not in essential:
-                            drop = it; break
+                            drop = it
+                            break
                 if drop is None:
                     break
                 print(f"[outfit] dropping {drop.id}", flush=True)
                 current = [i for i in current if i is not drop]
-                # if a body/covering piece was dropped, refill from own
-                current = self._clean_outfit(current, own_items) \
-                    if self._outfit_cat(drop.id) in essential else current
         raise last
 
     async def _is_privileged(self, user: User) -> bool:
