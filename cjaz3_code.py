@@ -648,6 +648,103 @@ class CJAZ3Bot(Bot):
     def _bot_id(self) -> str:
         return self.session.user_id if self.session else ""
 
+
+    # --- robust outfit copy (شبیه) ---
+    _OUTFIT_CAT = re.compile(
+        r"^(body-flesh|eyebrow|eye|nose|mouth|shirt|pants|skirt|"
+        r"dress|fullsuit)(?:[-_]|$)")
+    _BODY_PARTS = ("body-flesh", "eye", "eyebrow", "nose", "mouth")
+
+    @classmethod
+    def _outfit_cat(cls, item_id):
+        m = cls._OUTFIT_CAT.match(str(item_id))
+        return m.group(1) if m else None
+
+    @classmethod
+    def _clean_outfit(cls, items, own_items):
+        """Clothing only, no account-bound, no dup id/category;
+        fill missing body parts / covering from bot's own outfit."""
+        out, seen_ids, seen_cats = [], set(), set()
+        for it in items or []:
+            if getattr(it, "type", "") != "clothing":
+                continue
+            if getattr(it, "account_bound", False):
+                continue
+            if it.id in seen_ids:
+                continue
+            cat = cls._outfit_cat(it.id)
+            if cat is not None and cat in seen_cats:
+                continue
+            seen_ids.add(it.id)
+            if cat is not None:
+                seen_cats.add(cat)
+            out.append(it)
+        own_by_cat = {}
+        for it in own_items or []:
+            if getattr(it, "type", "") != "clothing":
+                continue
+            cat = cls._outfit_cat(it.id)
+            if cat is not None and cat not in own_by_cat:
+                own_by_cat[cat] = it
+        for part in cls._BODY_PARTS:
+            if part not in seen_cats and part in own_by_cat:
+                out.append(own_by_cat[part]); seen_cats.add(part)
+        covered = ({"shirt", "pants"} <= seen_cats or
+                   {"shirt", "skirt"} <= seen_cats or
+                   "dress" in seen_cats or "fullsuit" in seen_cats)
+        if not covered:
+            for cat in ("shirt", "pants"):
+                if cat not in seen_cats and cat in own_by_cat:
+                    out.append(own_by_cat[cat]); seen_cats.add(cat)
+        return out
+
+    async def _wear_robust(self, items, own_items):
+        """Try full outfit, then cleaned, then drop rejected items
+        one by one (accessories first) keeping body+covering."""
+        print("[outfit] items=" + repr(
+            [(getattr(i, "id", "?"), getattr(i, "type", "?"),
+              bool(getattr(i, "account_bound", False)))
+             for i in (items or [])]), flush=True)
+        try:
+            await asyncio.wait_for(self.api.wear(items), timeout=15)
+            return len(items or [])
+        except Exception as e:
+            print(f"[outfit] full wear failed: {e!r}", flush=True)
+            last = e
+        current = self._clean_outfit(items, own_items)
+        essential = set(self._BODY_PARTS) | {
+            "shirt", "pants", "skirt", "dress", "fullsuit"}
+        for _ in range(len(current) + 2):
+            if not current:
+                break
+            try:
+                await asyncio.wait_for(self.api.wear(current), timeout=15)
+                print(f"[outfit] cleaned wear ok ({len(current)} items)",
+                      flush=True)
+                return len(current)
+            except Exception as e:
+                last = e
+                print(f"[outfit] cleaned wear failed "
+                      f"({len(current)} items): {e!r}", flush=True)
+                msg = str(e)
+                drop = None
+                for it in current:
+                    if it.id and it.id in msg:
+                        drop = it; break
+                if drop is None:
+                    # drop last non-essential accessory
+                    for it in reversed(current):
+                        if self._outfit_cat(it.id) not in essential:
+                            drop = it; break
+                if drop is None:
+                    break
+                print(f"[outfit] dropping {drop.id}", flush=True)
+                current = [i for i in current if i is not drop]
+                # if a body/covering piece was dropped, refill from own
+                current = self._clean_outfit(current, own_items) \
+                    if self._outfit_cat(drop.id) in essential else current
+        raise last
+
     async def _is_privileged(self, user: User) -> bool:
         # Bot owner, bot admins, room owner, room admins (moderators).
         if user.username.lower() == OWNER_USERNAME.lower():
@@ -2449,7 +2546,15 @@ class CJAZ3Bot(Bot):
             try:
                 items = await asyncio.wait_for(
                     self.api.outfit_of(target_id), timeout=15)
-                await asyncio.wait_for(self.api.wear(items), timeout=15)
+                own_items = []
+                if self._bot_id:
+                    try:
+                        own_items = await asyncio.wait_for(
+                            self.api.outfit_of(self._bot_id), timeout=15)
+                    except Exception as e:
+                        print(f"[outfit] own outfit failed: {e!r}",
+                              flush=True)
+                worn = await self._wear_robust(items, own_items)
             except Exception as e:
                 print(f"[outfit] copy @{target_label} failed: {e!r}",
                       flush=True)
@@ -2457,7 +2562,7 @@ class CJAZ3Bot(Bot):
                     f"نشد اسکینم شبیه @{target_label} بشه 😕"))
                 return
             print(f"[outfit] copied @{target_label} by {user.username} "
-                  f"({len(items)} items)", flush=True)
+                  f"({worn} items)", flush=True)
             await self._call("outfit", self._reply_coro(
                 f"اسکینم شبیه @{target_label} شد 👕"))
             return
